@@ -4,30 +4,11 @@ import { areaUnit, lenUnit } from "./units";
 import { distToSeg, pointInPoly } from "./geometry.js";
 import { shapeLabelValue } from "./shapeLabels.js";
 import { resolveSymbolFields, symbolNoteKey } from "./planSymbols";
-import { lookupScheduleKb, lookupScheduleKbForRoom } from "./symbolScheduleKb";
+import { lookupScheduleKb, lookupScheduleKbForRoom, roomMatchScore, normRoomKey } from "./symbolScheduleKb";
 import { parseOpeningSize, openingsDeductSfLinear, openingsDeductSfFloorPerim } from "./wallOpenings.js";
 
 export function rowKey(shapeId) {
   return `shape::${shapeId}`;
-}
-
-function normRoom(s) {
-  return (s || "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
-}
-
-/** 0–100: how closely two room names match (strict — avoids LOUNGE matching every lounge). */
-function roomMatchScore(a, b) {
-  const na = normRoom(a), nb = normRoom(b);
-  if (!na || !nb) return 0;
-  if (na === nb) return 100;
-  if (na.includes(nb) || nb.includes(na)) return 85;
-  const wa = na.split(" ").filter((w) => w.length > 2);
-  const wb = nb.split(" ").filter((w) => w.length > 2);
-  if (!wa.length || !wb.length) return 0;
-  const common = wa.filter((w) => wb.includes(w));
-  if (common.length >= 2) return 75;
-  if (common.length === 1 && wa.length === 1 && wb.length === 1) return 65;
-  return 0;
 }
 
 function kbEntriesForRoomStrict(kb, roomName, minScore = 65) {
@@ -171,11 +152,12 @@ export function resolveMaskFinishDetails(row, conditionDescription = "", schedul
   if (!description && !finishRef && !tag) return null;
 
   const kbEntry = scheduleKb ? lookupMaskFinish(scheduleKb, tag, room, sheetFloor) : null;
-  const skirtingTag = kbEntry?.skirting_tag || finishRef?.skirting_tag || "";
-  const wallTag = kbEntry?.wall_tag || finishRef?.wall_tag || "";
-  const ceilingTag = kbEntry?.ceiling_tag || finishRef?.ceiling_tag || "";
+  const effectiveRef = kbEntry || finishRef;
+  const skirtingTag = effectiveRef?.skirting_tag || "";
+  const wallTag = effectiveRef?.wall_tag || "";
+  const ceilingTag = effectiveRef?.ceiling_tag || "";
 
-  let floor_finish = (kbEntry?.description || description).trim();
+  let floor_finish = (effectiveRef?.description || description).trim();
   let skirting = descForFinishTag(scheduleKb, skirtingTag, room, sheetFloor);
   let wall_finishes = descForFinishTag(scheduleKb, wallTag, room, sheetFloor);
   let ceiling = descForFinishTag(scheduleKb, ceilingTag, room, sheetFloor);
@@ -192,23 +174,24 @@ export function resolveMaskFinishDetails(row, conditionDescription = "", schedul
 
   return {
     tag,
-    room_name: row.room || row.room_detected || finishRef?.room_name || "",
-    type: finishRef?.type || "Finish code",
+    room_name: row.room || row.room_detected || effectiveRef?.room_name || "",
+    type: effectiveRef?.type || "Finish code",
     description,
     floor_finish,
     skirting,
     wall_finishes,
     ceiling,
-    size: finishRef?.size || "",
-    fire_rating: finishRef?.fire_rating || "",
-    floors: finishRef?.floors || sheetFloor || "",
-    manufacturer: finishRef?.manufacturer || "",
-    style: finishRef?.style || "",
-    color: finishRef?.color || "",
-    remarks: finishRef?.remarks || "",
-    source: finishRef?.source || finishRef?.source_title || "",
-    source_sheet: finishRef?.source_sheet || "",
-    source_bbox: finishRef?.source_bbox || null,
+    size: effectiveRef?.size || "",
+    fire_rating: effectiveRef?.fire_rating || "",
+    floors: effectiveRef?.floors || sheetFloor || "",
+    manufacturer: effectiveRef?.manufacturer || "",
+    style: effectiveRef?.style || "",
+    color: effectiveRef?.color || "",
+    remarks: effectiveRef?.remarks || "",
+    source: effectiveRef?.source || effectiveRef?.source_title || "",
+    source_sheet: effectiveRef?.source_sheet || "",
+    source_bbox: effectiveRef?.source_bbox || null,
+    space_bbox: effectiveRef?.space_bbox || null,
   };
 }
 
@@ -233,6 +216,7 @@ function refFromKb(entry, sourceLabel = "Schedule") {
     source_sheet: entry.source_sheet || "",
     source_title: entry.source_title || "",
     source_bbox: entry.source_bbox || null,
+    space_bbox: entry.space_bbox || null,
     relevance: 0,
   };
 }
@@ -475,15 +459,80 @@ function detectRoomFromFloorMasks(shape, allShapes, dims, ctx) {
   return "";
 }
 
-export function detectRoomName(shape, ctx, allShapes = null) {
-  const assigned = shapeLabelValue(shape);
-  if (assigned) return assigned;
+const DETAIL_TAG_RE = /^DETAIL\s+\d/i;
+const isDetailTag = (t) => DETAIL_TAG_RE.test(String(t || "").trim());
 
-  // Panel bitmap may not be ready yet (shapes restored before sheets paint) —
-  // skip geometry lookup rather than crash BoqPanel on dims.w.
-  const dims = ctx?.panelImgs?.[shape.sheet_id];
-  if (!dims?.w || !dims?.h) return "";
+export function detectRoomName(shape, ctx, allShapes = null) {
+  const assigned = shapeLabelValue(shape) || shape?.room || shape?.room_name || shape?.room_detected || "";
+  if (assigned && !isDetailTag(assigned)) return assigned;
+
+  const sheetMatch = (k1, k2) => {
+    if (!k1 || !k2) return false;
+    if (k1 === k2) return true;
+    const n1 = String(k1).replace(/#\d+$/, "").trim().toLowerCase();
+    const n2 = String(k2).replace(/#\d+$/, "").trim().toLowerCase();
+    return n1 === n2 || n1.includes(n2) || n2.includes(n1);
+  };
+
+  const dims = ctx?.panelImgs?.[shape.sheet_id]
+    || Object.entries(ctx?.panelImgs || {}).find(([k]) => sheetMatch(k, shape.sheet_id))?.[1]
+    || null;
+  if (!(dims?.w > 0 && dims?.h > 0)) return "";
+
   const poly = shapePolyPx(shape, dims);
+
+  const { planSymbols = [], roomLabelsBySheet = {}, symbolNotes = {} } = ctx || {};
+  const roomLabels = (roomLabelsBySheet[shape.sheet_id]
+    || Object.entries(roomLabelsBySheet).find(([k]) => sheetMatch(k, shape.sheet_id))?.[1]
+    || []).filter((lbl) => !isDetailTag(lbl.text));
+  const syms = (planSymbols || []).filter((s) => !s.sheet_id || sheetMatch(s.sheet_id, shape.sheet_id));
+
+  // Line / Skirting / Wall line (2 vertices or linear/surface role)
+  if (poly.length === 2 || shape.measure_role === "linear" || shape.measure_role === "surface_area") {
+    const p0 = poly[0] || [0, 0];
+    const p1 = poly[poly.length - 1] || p0;
+    const mx = (p0[0] + p1[0]) / 2;
+    const my = (p0[1] + p1[1]) / 2;
+
+    // Check if line touches or sits inside any floor_area shape in allShapes
+    if (Array.isArray(allShapes)) {
+      for (const other of allShapes) {
+        if (other.id === shape.id || other.sheet_id !== shape.sheet_id || other.measure_role !== "floor_area") continue;
+        const op = shapePolyPx(other, dims);
+        if (op.length >= 3 && (pointInPoly(mx, my, op) || pointInPoly(p0[0], p0[1], op) || pointInPoly(p1[0], p1[1], op))) {
+          const r = detectRoomName(other, ctx, allShapes);
+          if (r) return r;
+        }
+      }
+    }
+
+    // Proximity to room labels
+    let bestDist = Infinity;
+    let bestTxt = "";
+    for (const lbl of roomLabels) {
+      const d = Math.hypot(lbl.x - mx, lbl.y - my);
+      if (d < bestDist && d < 220) {
+        bestDist = d;
+        bestTxt = lbl.text;
+      }
+    }
+    if (bestTxt && !isDetailTag(bestTxt)) return bestTxt;
+
+    // Proximity to plan symbols
+    for (const sym of syms) {
+      if (sym.kind === "detail") continue;
+      const noteKey = symbolNoteKey(sym.sheet_id, sym.tag, sym.x, sym.y);
+      const fields = resolveSymbolFields(sym.schedule, symbolNotes[noteKey], sym.room_name);
+      const room = fields.room_name;
+      if (!room || isDetailTag(room)) continue;
+      const d = Math.hypot(sym.x - mx, sym.y - my);
+      if (d < bestDist && d < 220) {
+        bestDist = d;
+        bestTxt = room;
+      }
+    }
+    if (bestTxt && !isDetailTag(bestTxt)) return bestTxt;
+  }
 
   // Wall network: room names live inside holes (or on matching floor masks).
   if (shape.measure_role === "wall_area" && shape.holes_norm?.length) {
@@ -498,8 +547,6 @@ export function detectRoomName(shape, ctx, allShapes = null) {
   if (poly.length < 3) return "";
 
   const [cx, cy] = polyCentroid(poly);
-  const { planSymbols, roomLabelsBySheet, symbolNotes } = ctx;
-  const roomLabels = roomLabelsBySheet[shape.sheet_id] || [];
 
   let bestLabel = null;
   for (const lbl of roomLabels) {
@@ -508,20 +555,46 @@ export function detectRoomName(shape, ctx, allShapes = null) {
     const score = d - lbl.h * 0.15;
     if (!bestLabel || score < bestLabel.score) bestLabel = { text: lbl.text, score };
   }
-  if (bestLabel) return bestLabel.text;
+  if (bestLabel && !isDetailTag(bestLabel.text)) return bestLabel.text;
 
-  const syms = (planSymbols || []).filter((s) => s.sheet_id === shape.sheet_id);
   let bestSym = null;
   for (const sym of syms) {
+    if (sym.kind === "detail") continue;
     if (!pointInShapePx(sym.x, sym.y, shape, dims)) continue;
     const noteKey = symbolNoteKey(sym.sheet_id, sym.tag, sym.x, sym.y);
     const fields = resolveSymbolFields(sym.schedule, symbolNotes[noteKey], sym.room_name);
     const room = fields.room_name;
-    if (!room) continue;
+    if (!room || isDetailTag(room)) continue;
     const d = Math.hypot(sym.x - cx, sym.y - cy);
     if (!bestSym || d < bestSym.d) bestSym = { room, d };
   }
   if (bestSym) return bestSym.room;
+
+  // Fallback: proximity to nearest room label within threshold
+  let nearDist = Infinity;
+  let nearTxt = "";
+  for (const lbl of roomLabels) {
+    const d = Math.hypot(lbl.x - cx, lbl.y - cy);
+    if (d < nearDist && d < 180) {
+      nearDist = d;
+      nearTxt = lbl.text;
+    }
+  }
+  if (nearTxt && !isDetailTag(nearTxt)) return nearTxt;
+
+  for (const sym of syms) {
+    if (sym.kind === "detail") continue;
+    const noteKey = symbolNoteKey(sym.sheet_id, sym.tag, sym.x, sym.y);
+    const fields = resolveSymbolFields(sym.schedule, symbolNotes[noteKey], sym.room_name);
+    const room = fields.room_name;
+    if (!room || isDetailTag(room)) continue;
+    const d = Math.hypot(sym.x - cx, sym.y - cy);
+    if (d < nearDist && d < 180) {
+      nearDist = d;
+      nearTxt = room;
+    }
+  }
+  if (nearTxt && !isDetailTag(nearTxt)) return nearTxt;
 
   return "";
 }
@@ -610,7 +683,7 @@ function mergeOpeningsForBoq(stored = [], nearby = []) {
   return out;
 }
 
-/** Floor + wall face for BOQ hover — wall deducts doors inside/on the trace. */
+/** Floor + wall face for BOQ hover & panel — includes complete client architectural breakdown. */
 export function boqWallFaceMetrics(shape, condition, detectCtx) {
   const cp = shape.computed || {};
   const role = shape.measure_role;
@@ -618,55 +691,90 @@ export function boqWallFaceMetrics(shape, condition, detectCtx) {
   const nearby = openingsFromNearbyDoors(shape, detectCtx);
   const stored = shape.openings || [];
 
-  if (role === "surface_area") {
-    const lf = cp.perimeter_lf || 0;
-    const gross = cp.gross_face_sf || +(lf * h).toFixed(2);
-    const openings = mergeOpeningsForBoq(stored, nearby);
-    const opening_sf = openingsDeductSfLinear(openings, lf, h);
-    const wall_sf = +Math.max(0, gross - opening_sf).toFixed(2);
-    return { floor_sf: 0, wall_sf, gross_wall_sf: gross, opening_sf, lf };
-  }
+  const openings = mergeOpeningsForBoq(stored, nearby);
+  const detailOpenings = openings.map((o) => {
+    const isUnnamed = !o.tag || /^(unnamed|door|window|opening)$/i.test(String(o.tag).trim());
+    const isWindow = o.kind === "window" || /^(W|WIN|GL)/i.test(String(o.tag || ""));
+    const kind = isWindow ? "window" : (o.kind || "door");
+    return {
+      tag: !isUnnamed ? o.tag : `Unnamed ${kind}`,
+      kind,
+      unnamed: isUnnamed,
+      width_ft: Number(o.width_ft) || (kind === "window" ? 4 : 3),
+      height_ft: Number(o.height_ft) || (kind === "window" ? 4 : 7),
+      sf: +(Math.max(0, Number(o.width_ft) || (kind === "window" ? 4 : 3)) * Math.max(0, Number(o.height_ft) || (kind === "window" ? 4 : 7))).toFixed(2),
+    };
+  });
 
-  if (role === "wall_area") {
-    const openings = mergeOpeningsForBoq(stored, nearby);
-    const gross = cp.gross_face_sf || cp.wall_face_sf || 0;
-    const lf = cp.perimeter_lf || 0;
-    const opening_sf = openings.length
+  const doors = detailOpenings.filter((o) => o.kind === "door");
+  const windows = detailOpenings.filter((o) => o.kind === "window");
+  const doors_deduct_sf = doors.reduce((acc, d) => acc + (d.sf || 0), 0);
+  const windows_deduct_sf = windows.reduce((acc, w) => acc + (w.sf || 0), 0);
+
+  const lf = cp.perimeter_lf || 0;
+  const skirting_gross_lf = lf;
+  const skirting_door_deduct_lf = doors.reduce((acc, d) => acc + (Number(d.width_ft) || 3), 0);
+  const skirting_net_lf = Math.max(0, skirting_gross_lf - skirting_door_deduct_lf);
+
+  let floor_net_sf = 0;
+  let floor_openings_sf = 0;
+  let floor_gross_sf = 0;
+  let gross_wall = 0;
+  let wall_sf = 0;
+  let opening_sf = 0;
+
+  if (role === "surface_area") {
+    gross_wall = cp.gross_face_sf || +(lf * h).toFixed(2);
+    opening_sf = openingsDeductSfLinear(openings, lf, h);
+    wall_sf = +Math.max(0, gross_wall - opening_sf).toFixed(2);
+  } else if (role === "wall_area") {
+    gross_wall = cp.gross_face_sf || cp.wall_face_sf || 0;
+    opening_sf = openings.length
       ? openingsDeductSfLinear(openings, lf || 1, h)
       : (cp.opening_sf || 0);
-    const wall_sf = cp.wall_face_sf != null && !stored.length && !nearby.length
+    wall_sf = cp.wall_face_sf != null && !stored.length && !nearby.length
       ? (cp.wall_face_sf || cp.area_sf || 0)
-      : +Math.max(0, gross - opening_sf).toFixed(2);
-    return {
-      floor_sf: 0,
-      wall_sf,
-      gross_wall_sf: gross,
-      opening_sf: stored.length || nearby.length ? opening_sf : (cp.opening_sf || 0),
-      lf,
-    };
+      : +Math.max(0, gross_wall - opening_sf).toFixed(2);
+  } else if (role === "floor_area") {
+    floor_net_sf = cp.area_sf || 0;
+    floor_openings_sf = cp.holes_area_sf || (shape.holes_norm?.length ? (cp.gross_area_sf ? Math.max(0, cp.gross_area_sf - floor_net_sf) : 0) : 0);
+    floor_gross_sf = cp.gross_area_sf || (floor_net_sf + floor_openings_sf);
+
+    gross_wall = +(lf * h).toFixed(2);
+    opening_sf = openingsDeductSfFloorPerim(openings, lf, h);
+    wall_sf = +Math.max(0, gross_wall - opening_sf).toFixed(2);
+  } else {
+    floor_net_sf = cp.area_sf || 0;
+    floor_gross_sf = floor_net_sf;
+    wall_sf = cp.wall_face_sf || cp.area_sf || 0;
+    gross_wall = cp.gross_face_sf || 0;
+    opening_sf = cp.opening_sf || 0;
   }
 
-  if (role === "floor_area") {
-    const lf = cp.perimeter_lf || 0;
-    const gross = +(lf * h).toFixed(2);
-    const openings = mergeOpeningsForBoq(stored, nearby);
-    const opening_sf = openingsDeductSfFloorPerim(openings, lf, h);
-    const wall_sf = +Math.max(0, gross - opening_sf).toFixed(2);
-    return {
-      floor_sf: cp.area_sf || 0,
-      wall_sf,
-      gross_wall_sf: gross,
-      opening_sf,
-      lf,
-    };
-  }
+  const ceiling_gross_sf = floor_gross_sf;
+  const ceiling_openings_sf = floor_openings_sf;
+  const ceiling_net_sf = floor_net_sf;
 
   return {
-    floor_sf: cp.area_sf || 0,
-    wall_sf: cp.wall_face_sf || cp.area_sf || 0,
-    gross_wall_sf: cp.gross_face_sf || 0,
-    opening_sf: cp.opening_sf || 0,
-    lf: cp.perimeter_lf || 0,
+    floor_sf: floor_net_sf,
+    floor_gross_sf,
+    floor_openings_sf,
+    floor_net_sf,
+    wall_sf,
+    gross_wall_sf: gross_wall,
+    opening_sf,
+    doors_deduct_sf,
+    windows_deduct_sf,
+    ceiling_gross_sf,
+    ceiling_openings_sf,
+    ceiling_net_sf,
+    doors,
+    windows,
+    skirting_gross_lf,
+    skirting_door_deduct_lf,
+    skirting_net_lf,
+    lf,
+    openings: detailOpenings,
   };
 }
 
@@ -692,7 +800,18 @@ export function buildShapeRows(shapes, conditions, detectCtx) {
     .map((s) => {
       const cond = byId.get(s.condition_id);
       const qty = shapeQuantities(s);
+      const face = boqWallFaceMetrics(s, cond, detectCtx);
       const room_detected = detectRoomName(s, detectCtx, shapes);
+      const schedule_refs = gatherShapeScheduleRefs(s, cond, detectCtx, room_detected);
+      let needs_review = false;
+      let review_reason = "";
+      if (!cond?.finish_tag && !s.finish_tag && !schedule_refs.length) {
+        needs_review = true;
+        review_reason = "No finish schedule tag assigned";
+      } else if (!room_detected && s.measure_role === "floor_area") {
+        needs_review = true;
+        review_reason = "Room name not detected on drawing";
+      }
       return {
         shape_id: s.id,
         sheet_id: s.sheet_id,
@@ -700,8 +819,29 @@ export function buildShapeRows(shapes, conditions, detectCtx) {
         finish_tag: cond?.finish_tag || "",
         color: cond?.color,
         room_detected,
-        schedule_refs: gatherShapeScheduleRefs(s, cond, detectCtx, room_detected),
+        schedule_refs,
+        needs_review,
+        review_reason,
         ...qty,
+        wall_sf: face.wall_sf ?? qty.wall_sf,
+        floor_sf: face.floor_sf ?? qty.floor_sf,
+        floor_gross_sf: face.floor_gross_sf || face.floor_sf || qty.floor_sf,
+        floor_openings_sf: face.floor_openings_sf || 0,
+        floor_net_sf: face.floor_net_sf || face.floor_sf || qty.floor_sf,
+        ceiling_gross_sf: face.ceiling_gross_sf || face.floor_sf || qty.floor_sf,
+        ceiling_openings_sf: face.ceiling_openings_sf || 0,
+        ceiling_net_sf: face.ceiling_net_sf || face.floor_sf || qty.floor_sf,
+        lf: face.lf ?? qty.lf,
+        gross_wall_sf: face.gross_wall_sf || 0,
+        opening_sf: face.opening_sf || 0,
+        doors_deduct_sf: face.doors_deduct_sf || 0,
+        windows_deduct_sf: face.windows_deduct_sf || 0,
+        doors: face.doors || [],
+        windows: face.windows || [],
+        skirting_gross_lf: face.skirting_gross_lf || face.lf || qty.lf,
+        skirting_door_deduct_lf: face.skirting_door_deduct_lf || 0,
+        skirting_net_lf: face.skirting_net_lf || face.lf || qty.lf,
+        openings: face.openings || [],
       };
     });
 }
@@ -736,29 +876,54 @@ export function resolveShapeBoq(shape, conditions, detectCtx, boqLines = [], uni
     });
   }
 
+  const needs_review = r.needs_review || (!meta.room && !r.room_detected && shape.measure_role === "floor_area");
+  const review_reason = r.review_reason || (needs_review ? "Please review room / finish details" : "");
+
+  const manualRate = meta.rate != null && meta.rate !== "" ? Number(meta.rate) : null;
+  const splitRate = meta.rate_material != null
+    ? (Number(meta.rate_material) || 0) + (Number(meta.rate_labour) || 0) + (Number(meta.rate_equipment) || 0) + (Number(meta.rate_sub) || 0)
+    : null;
+  const rate = manualRate != null ? manualRate : (splitRate != null ? splitRate : (pricing.rate ?? null));
+  const amount = meta.amount != null && meta.amount !== ""
+    ? Number(meta.amount)
+    : (rate != null ? +(qty * rate).toFixed(2) : (pricing.amount ?? null));
+
   return {
     ...r,
     ...displayRow,
+    ...face,
     role: r.role || shape.measure_role,
     gross_wall_sf: face.gross_wall_sf || 0,
     opening_sf: face.opening_sf || 0,
+    openings: face.openings || [],
+    doors: face.doors || [],
+    windows: face.windows || [],
+    skirting_gross_lf: face.skirting_gross_lf || 0,
+    skirting_door_deduct_lf: face.skirting_door_deduct_lf || 0,
+    skirting_net_lf: face.skirting_net_lf || 0,
+    floor_gross_sf: face.floor_gross_sf || 0,
+    floor_openings_sf: face.floor_openings_sf || 0,
+    floor_net_sf: face.floor_net_sf || 0,
+    ceiling_gross_sf: face.ceiling_gross_sf || 0,
+    ceiling_openings_sf: face.ceiling_openings_sf || 0,
+    ceiling_net_sf: face.ceiling_net_sf || 0,
     room: meta.room || r.room_detected || "",
     qty,
     unit: meta.unit || pq.unit,
     description: meta.description || autoDesc,
     schedule_refs: r.schedule_refs || [],
+    needs_review,
+    review_reason,
     finish_details: resolveMaskFinishDetails({
       ...r,
       ...displayRow,
       room: meta.room || r.room_detected || "",
       description: meta.description || autoDesc,
     }, cond?.description || "", detectCtx?.scheduleKb),
-    rate: meta.rate_material != null
-      ? (Number(meta.rate_material) || 0) + (Number(meta.rate_labour) || 0) + (Number(meta.rate_equipment) || 0) + (Number(meta.rate_sub) || 0)
-      : (pricing.rate ?? null),
-    amount: meta.amount != null ? Number(meta.amount) : (pricing.amount ?? null),
+    rate,
+    amount,
     currency: pricing.currency || pricingCtx?.currency || "AED",
-    priced_from: pricing.priced_from || null,
+    priced_from: pricing.priced_from || (manualRate != null ? "Manual input" : null),
     material_rate_id: meta.material_rate_id || pricing.material_rate_id || null,
   };
 }

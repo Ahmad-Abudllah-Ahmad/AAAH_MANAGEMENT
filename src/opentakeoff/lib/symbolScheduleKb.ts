@@ -37,6 +37,7 @@ export interface ScheduleKbEntry {
   source_sheet: string;
   source_title: string;
   source_bbox: SourceBBox;
+  space_bbox?: SourceBBox;
 }
 
 export interface SheetMeta {
@@ -129,24 +130,240 @@ export function tagLookupKeys(tag: string): string[] {
       keys.add(`${fm[1]}-${fm[2]}`);
     }
   }
+  // Detail / enlarged-plan sheet numbers (callout bubble targets): A4101, A-4101
+  const am = n.match(/^([A-Z])(\d{4,5})$/);
+  if (am) {
+    keys.add(`${am[1]}${am[2]}`);
+    keys.add(`${am[1]}-${am[2]}`);
+    keys.add(`${am[1]}.${am[2]}`);
+  }
   return [...keys];
 }
 
-function normRoomKey(s: string): string {
-  return (s || "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
+export function normRoomKey(s: string): string {
+  let str = (s || "").toUpperCase().trim();
+  // Strip leading numbering e.g. "04.", "10.", "00.", "1.", "#1"
+  str = str.replace(/^\d{1,3}\s*[\.\-–—:]\s*/, "");
+  // Strip trailing unit/apartment tags like "T1-10", "T1-09", "T1-14", "APT-101"
+  str = str.replace(/\b[A-Z0-9]{1,3}[-_]\d{1,4}\b/g, "");
+  // Replace non-alphanumeric with space
+  str = str.replace(/[^A-Z0-9]+/g, " ").trim();
+  return str;
 }
 
-function roomKeyMatch(a: string, b: string): boolean {
+/**
+ * Maps a room name into its canonical semantic category tokens
+ * to ensure 100% accurate matching between floor plan tags and finishes schedules.
+ */
+export function canonicalRoomTokens(s: string): string[] {
+  const norm = normRoomKey(s);
+  if (!norm) return [];
+  const words = norm.split(" ").filter((w) => w.length > 0);
+  const out: string[] = [];
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    // Master bedroom / M.Bed room / Bedroom / Bedrooms
+    if (w === "MBEDROOM" || w === "MBED" || (w === "M" && words[i + 1]?.startsWith("BED"))) {
+      out.push("BEDROOM");
+      if (w === "M") i++;
+      continue;
+    }
+    if (w === "BEDROOM" || w === "BEDROOMS" || (w === "BED" && (words[i + 1] === "ROOM" || words[i + 1] === "ROOMS" || words[i + 1] === "RM"))) {
+      out.push("BEDROOM");
+      if (w === "BED" && (words[i + 1] === "ROOM" || words[i + 1] === "ROOMS" || words[i + 1] === "RM")) i++;
+      continue;
+    }
+    // Gym / Gymnasium / Fitness / Health club / Workout
+    if (w === "GYM" || w === "GYMNASIUM" || w === "FITNESS" || w === "WORKOUT") {
+      out.push("GYM");
+      continue;
+    }
+    // Dressing room / Dress / Closet / Walk-in closet
+    if (w === "DRESS" || w === "DRESSING" || (w === "WALK" && words[i + 1] === "IN" && words[i + 2] === "CLOSET")) {
+      out.push("DRESSING");
+      if (w === "WALK") i += 2;
+      continue;
+    }
+    // Living / Dining
+    if (w === "LIVING" || w === "DINING") {
+      out.push(w);
+      continue;
+    }
+    // Kitchen / Open kitchen / Closed kitchen
+    if (w === "KITCHEN" || w === "KITCHENETTE") {
+      out.push("KITCHEN");
+      continue;
+    }
+    // Bath / Bathroom / Bathrooms / Bahtrooms / Toilet / Toilets / WC / Powder
+    if (w === "BATH" || w === "BATHROOM" || w === "BATHROOMS" || w === "BAHTROOMS" || w === "TOILET" || w === "TOILETS" || w === "WC" || w === "POWDER") {
+      out.push("BATHROOM");
+      continue;
+    }
+    // Balcony / Terrace / Patio
+    if (w === "BALCONY" || w === "TERRACE" || w === "PATIO") {
+      out.push("BALCONY");
+      continue;
+    }
+    // Maid / Maid's room / Maids
+    if (w === "MAID" || w === "MAIDS" || w === "MAID'S" || w === "SERVANT") {
+      out.push("MAID");
+      continue;
+    }
+    // Corridor / Hallway / Passage
+    if (w === "CORRIDOR" || w === "HALLWAY" || w === "PASSAGE" || w === "HALL") {
+      out.push("CORRIDOR");
+      continue;
+    }
+    // Lift / Lifts / Elevator lobby
+    if (w === "LIFT" || w === "LIFTS" || w === "ELEVATOR" || w === "ELEVATORS" || w === "ELEV") {
+      out.push("LIFT");
+      continue;
+    }
+    // Lobby / Lift lobby / Fire lift lobby / Entrance
+    if (w === "ENT" || w === "ENTRANCE") {
+      out.push("LOBBY");
+      continue;
+    }
+    if (w === "LOBBY" || w === "FOYER") {
+      out.push("LOBBY");
+      continue;
+    }
+    // Store / Storage
+    if (w === "STORE" || w === "STORAGE") {
+      out.push("STORE");
+      continue;
+    }
+    // Stairs / Staircase
+    if (w === "STAIRS" || w === "STAIRCASE" || w === "STAIR") {
+      out.push("STAIRS");
+      continue;
+    }
+    // Kids playing / Play area
+    if (w === "PLAYING" || w === "PLAY") {
+      out.push("PLAY");
+      continue;
+    }
+    // Garbage / Refuse / Waste
+    if (w === "GARBAGE" || w === "REFUSE" || w === "WASTE") {
+      out.push("GARBAGE");
+      continue;
+    }
+    // MEP / Electrical / Pump / Telecom / ELV
+    if (w === "MEP" || w === "ELECTRICAL" || w === "ELEC" || w === "PUMP" || w === "TEL" || w === "ELV") {
+      out.push("MEP");
+      continue;
+    }
+    if (w !== "ROOM" && w !== "ROOMS" && w !== "AREA" && w !== "PLAN" && w !== "AND" && w.length > 1) {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+const DISTINCTIVE_ROOM_TOKENS = [
+  "GYM", "BEDROOM", "DRESSING", "KITCHEN", "BATHROOM", "BALCONY", "MAID",
+  "CORRIDOR", "STORE", "STAIRS", "GARBAGE", "MEP", "LOBBY", "LIVING", "DINING", "LIFT",
+];
+
+/** Tokens too broad to match on alone when both names have other words (e.g. LOBBY). */
+const GENERIC_ROOM_TOKENS = new Set(["LOBBY", "CORRIDOR", "ROOM", "ROOMS", "AREA", "HALL", "PLAN"]);
+
+function stemRoomWord(w: string): string {
+  if (w.length > 4 && w.endsWith("S")) return w.slice(0, -1);
+  if (w.length > 3 && w.endsWith("S")) return w.slice(0, -1);
+  return w;
+}
+
+/** Word-level overlap with plural stems — catches LIFTS↔LIFT when canonical tokens differ. */
+function roomWordOverlapScore(na: string, nb: string): number {
+  const wa = na.split(" ").filter((w) => w.length > 1 && !GENERIC_ROOM_TOKENS.has(w));
+  const wb = nb.split(" ").filter((w) => w.length > 1 && !GENERIC_ROOM_TOKENS.has(w));
+  const ga = na.split(" ").filter((w) => GENERIC_ROOM_TOKENS.has(w));
+  const gb = nb.split(" ").filter((w) => GENERIC_ROOM_TOKENS.has(w));
+  const contentWa = wa.length ? wa : na.split(" ").filter((w) => w.length > 1);
+  const contentWb = wb.length ? wb : nb.split(" ").filter((w) => w.length > 1);
+  if (!contentWa.length || !contentWb.length) return 0;
+  let matched = 0;
+  for (const a of contentWa) {
+    const sa = stemRoomWord(a);
+    const hit = contentWb.some((b) => {
+      const sb = stemRoomWord(b);
+      return a === b || sa === sb || sa === b || sb === a
+        || (sa.length >= 4 && sb.length >= 4 && (sa.includes(sb) || sb.includes(sa)));
+    });
+    if (hit) matched++;
+  }
+  const genericMatch = ga.some((g) => gb.includes(g)) ? 1 : 0;
+  const contentRatio = matched / Math.max(contentWa.length, contentWb.length);
+  const score = contentRatio * 88 + genericMatch * 12;
+  return Math.round(Math.min(100, score));
+}
+
+/** Minimum score to accept a fuzzy finishes-schedule room match. */
+export const ROOM_MATCH_FUZZY_MIN = 50;
+
+/** Core room-name match (no slash-separated segment expansion). */
+function roomMatchScoreCore(a: string, b: string): number {
   const na = normRoomKey(a);
   const nb = normRoomKey(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  if (na.includes(nb) || nb.includes(na)) return true;
-  const wa = na.split(" ").filter((w) => w.length > 2);
-  const wb = nb.split(" ").filter((w) => w.length > 2);
-  if (!wa.length || !wb.length) return false;
-  const common = wa.filter((w) => wb.includes(w));
-  return common.length >= 2 || (common.length === 1 && (wa.length === 1 || wb.length === 1));
+  if (!na || !nb) return 0;
+  if (na === nb) return 100;
+
+  const ca = canonicalRoomTokens(a);
+  const cb = canonicalRoomTokens(b);
+  if (ca.length && cb.length) {
+    const setB = new Set(cb);
+    const common = ca.filter((t) => setB.has(t));
+    if (common.length === ca.length && common.length === cb.length) return 100;
+    if (common.length >= 2) return 90;
+    if (common.length === 1) {
+      const token = common[0];
+      const isDistinctive = DISTINCTIVE_ROOM_TOKENS.includes(token);
+      const isGeneric = GENERIC_ROOM_TOKENS.has(token);
+      if (ca.length > 1 && cb.length > 1 && isGeneric) {
+        return roomWordOverlapScore(na, nb);
+      }
+      if (isDistinctive && (ca.length === 1 || cb.length === 1)) return 100;
+      if (isDistinctive) return 85;
+      return 65;
+    }
+  }
+
+  if (na.includes(nb) || nb.includes(na)) return 80;
+  return roomWordOverlapScore(na, nb);
+}
+
+/**
+ * 0–100 match score between two room names:
+ * 100 = exact semantic match (e.g. "M.BED ROOM T1-10" matches "10.BEDROOMS", "GYM" matches "07.GYM")
+ */
+export function roomMatchScore(a: string, b: string): number {
+  const direct = roomMatchScoreCore(a, b);
+  if (direct >= 65) return direct;
+
+  // Finishes schedules often group rooms: "04.ENT.LOBBY / LIVING / DINING"
+  const segments = (s: string) => (s || "").split("/").map((p) => p.trim()).filter(Boolean);
+  const partsA = segments(a);
+  const partsB = segments(b);
+  if (partsA.length <= 1 && partsB.length <= 1) return direct;
+
+  let best = direct;
+  for (const seg of partsA) best = Math.max(best, roomMatchScoreCore(seg, b));
+  for (const seg of partsB) best = Math.max(best, roomMatchScoreCore(a, seg));
+  for (const sa of partsA) {
+    for (const sb of partsB) best = Math.max(best, roomMatchScoreCore(sa, sb));
+  }
+  return best;
+}
+
+export function roomKeyMatch(a: string, b: string): boolean {
+  return roomMatchScore(a, b) >= 65;
+}
+
+/** Pick the single best schedule row name for a plan room (exact or closest similar). */
+export function bestScheduleRoomMatchScore(planRoom: string, scheduleRoom: string): number {
+  return roomMatchScore(scheduleRoom, planRoom);
 }
 
 function tokW(t: SymbolToken): number {
@@ -155,6 +372,74 @@ function tokW(t: SymbolToken): number {
 
 function pageTextOf(tokens: SymbolToken[]): string {
   return tokens.map((t) => t.str || "").join(" ");
+}
+
+const DETAIL_SHEET_TAG_RE = /^[A-Z]\d{4,5}$/;
+
+/** Normalize detail-sheet ids (A4101, A-4101) for callout ↔ sheet matching. */
+export function canonDetailSheetTag(raw: string): string | null {
+  const t = (raw || "").trim().toUpperCase().replace(/[\s.-]/g, "");
+  return DETAIL_SHEET_TAG_RE.test(t) ? t : null;
+}
+
+/** Read a detail-sheet number from the filename or title-block tokens (lower-right). */
+export function extractDetailSheetTag(fileName: string, tokens: SymbolToken[]): string | null {
+  const fn = (fileName || "").toUpperCase();
+  const fm = fn.match(/\b([A-Z]\d{4,5})\b/);
+  if (fm) return fm[1];
+  let best: string | null = null, bestScore = 0;
+  for (const t of tokens || []) {
+    const tag = canonDetailSheetTag(t.str || "");
+    if (!tag) continue;
+    const h = Math.max(6, t.h || 10);
+    const x = t.x || 0, y = t.y || 0;
+    // Title block sits lower-right — prefer larger glyphs there.
+    const score = h * 2 + x * 0.002 + y * 0.002;
+    if (score > bestScore) { bestScore = score; best = tag; }
+  }
+  return best;
+}
+
+function shouldIndexOwnSheetNumber(baseName: string, cls: SheetClass): boolean {
+  const fn = (baseName || "").toUpperCase();
+  if (cls === "detail" || cls === "door_schedule" || cls === "window_schedule" || cls === "finish_schedule") {
+    return true;
+  }
+  // Skip floor plans / elevations — their A1105-style numbers are not callout targets.
+  if (/\b(PLAN|ELEVATION|LAYOUT|SITE|SCHEMATIC|OVERALL)\b/.test(fn)) return false;
+  // Detail / enlarged sheets named A4101-… even without "DETAIL" in the filename.
+  return /^[A-Z]\d{4,5}\b/.test(fn);
+}
+
+function sheetOwnNumberEntry(
+  meta: SheetMeta,
+  tokens: SymbolToken[],
+  cls: SheetClass,
+): ScheduleKbEntry | null {
+  const baseName = (meta.file_name || "").replace(/\\/g, "/").split("/").pop() || meta.file_name;
+  if (!shouldIndexOwnSheetNumber(baseName, cls)) return null;
+  const tag = extractDetailSheetTag(baseName, tokens);
+  if (!tag) return null;
+  return {
+    tag,
+    kind: "detail",
+    description: baseName.replace(/\.pdf$/i, ""),
+    type: cls === "detail" ? "Detail sheet" : "Drawing sheet",
+    source_sheet: meta.sheet_id,
+    source_title: baseName.replace(/\.pdf$/i, ""),
+    source_bbox: { x: 0, y: 0, w: 400, h: 300 },
+  };
+}
+
+function appendOwnSheetNumber(
+  entries: ScheduleKbEntry[],
+  meta: SheetMeta,
+  tokens: SymbolToken[],
+  cls: SheetClass,
+): ScheduleKbEntry[] {
+  const own = sheetOwnNumberEntry(meta, tokens, cls);
+  if (own && !entries.some((e) => canonDetailSheetTag(e.tag || "") === own.tag)) entries.push(own);
+  return entries;
 }
 
 /**
@@ -708,7 +993,7 @@ function isFinishesTablePage(text: string): boolean {
 }
 
 const FINISH_CODE_RE = /^[A-Z]{2,4}-[A-Z0-9]{1,4}$/;
-const FLOOR_FINISH_MARK_RE = /^(PT|STN|RUB|EPD|CPT|LVT|VCT|RB|ACT|SK|WP|WD|FC|PC)-[A-Z0-9]{1,4}$/i;
+const FLOOR_FINISH_MARK_RE = /^(PT|STN|RUB|EPD|EPO|CPT|LVT|VCT|RB|ACT|SK|WP|WD|FC|PC|VN|MT|SF|MR|GRP|GRN)-[A-Z0-9]{1,4}$/i;
 
 function isFloorSectionHeader(text: string): string | null {
   const up = (text || "").toUpperCase().trim().replace(/\s+/g, " ");
@@ -811,6 +1096,17 @@ export function parseFinishesScheduleTable(
     }
     if (!description || description.length < 8) continue;
 
+    const spaceXs = spaceTokens.map((t) => t.x);
+    const spaceX1s = spaceTokens.map((t) => t.x + tokW(t));
+    const spaceYs = spaceTokens.map((t) => t.y - (t.h || 10));
+    const spaceY1s = spaceTokens.map((t) => t.y + (t.h || 10) * 0.4);
+    const space_bbox: SourceBBox | undefined = spaceTokens.length ? {
+      x: Math.round(Math.max(0, Math.min(...spaceXs) - 4)),
+      y: Math.round(Math.max(0, Math.min(...spaceYs) - 2)),
+      w: Math.round(Math.max(36, Math.max(...spaceX1s) - Math.min(...spaceXs) + 8)),
+      h: Math.round(Math.max(16, Math.max(...spaceY1s) - Math.min(...spaceYs) + 4)),
+    } : undefined;
+
     const h = Math.max(6, floorMark.h || 10);
     const entry: ScheduleKbEntry = {
       tag,
@@ -824,11 +1120,12 @@ export function parseFinishesScheduleTable(
       source_sheet: meta.sheet_id,
       source_title: meta.file_name.replace(/\.pdf$/i, ""),
       source_bbox: {
-        x: Math.min(...line.tokens.map((t) => t.x)) - 8,
-        y: floorMark.y - h * 2,
-        w: Math.max(tokW(floorMark) + 220, 240),
-        h: h * 8,
+        x: floorMark.x - 6,
+        y: floorMark.y - h * 1.2,
+        w: Math.max(tokW(floorMark) + 12, 38),
+        h: Math.max(h * 2.4, 20),
       },
+      space_bbox,
     };
     const dedupeKey = `${tag}::${normRoomKey(room_name)}::${normFloorKey(floorCtx)}`;
     const prev = byKey.get(dedupeKey);
@@ -883,6 +1180,7 @@ export function parseFinishScheduleTokens(
   const byTag = new Map<string, ScheduleKbEntry>();
   let pendingDesc: string[] = [];
   let roomCtx = "";
+  let roomBbox: SourceBBox | undefined = undefined;
 
   for (const line of lines) {
     const up = line.text.toUpperCase();
@@ -890,6 +1188,16 @@ export function parseFinishScheduleTokens(
     const roomM = up.match(/^(\d{1,2})\.\s*([A-Z][A-Z0-9 &/'/-]{2,40})$/);
     if (roomM) {
       roomCtx = roomM[2].trim();
+      const rXs = line.tokens.map((t) => t.x);
+      const rX1s = line.tokens.map((t) => t.x + tokW(t));
+      const rYs = line.tokens.map((t) => t.y - (t.h || 10));
+      const rY1s = line.tokens.map((t) => t.y + (t.h || 10) * 0.4);
+      roomBbox = line.tokens.length ? {
+        x: Math.round(Math.max(0, Math.min(...rXs) - 4)),
+        y: Math.round(Math.max(0, Math.min(...rYs) - 2)),
+        w: Math.round(Math.max(36, Math.max(...rX1s) - Math.min(...rXs) + 8)),
+        h: Math.round(Math.max(16, Math.max(...rY1s) - Math.min(...rYs) + 4)),
+      } : undefined;
       pendingDesc = [];
       continue;
     }
@@ -918,11 +1226,12 @@ export function parseFinishScheduleTokens(
         source_sheet: meta.sheet_id,
         source_title: meta.file_name.replace(/\.pdf$/i, ""),
         source_bbox: {
-          x: codeTok.x - 8,
-          y: codeTok.y - h * 6,
-          w: Math.max(tokW(codeTok) + 16, 180),
-          h: h * 10,
+          x: codeTok.x - 6,
+          y: codeTok.y - h * 1.2,
+          w: Math.max(tokW(codeTok) + 12, 38),
+          h: Math.max(h * 2.4, 20),
         },
+        space_bbox: roomBbox,
       };
       // Keep one row per finish tag per room group (same tag can repeat under different rooms).
       const dedupeKey = `${tag}::${normRoomKey(roomCtx)}`;
@@ -960,38 +1269,26 @@ export function extractScheduleKbFromSheet(
     const steel = parseSteelDoorFrameSchedule(tokens, meta);
     // Prefer steel parser results on pressed-steel sheets; merge both otherwise
     if (/PRESSED\s+STEEL|STEEL\s+DOOR/i.test(meta.file_name) || /DOOR\s*&\s*FRAME\s+SCHED/i.test(pageSlice)) {
-      return steel.length ? steel : wooden;
+      return appendOwnSheetNumber(steel.length ? steel : wooden, meta, tokens, cls);
     }
-    return [...wooden, ...steel];
+    return appendOwnSheetNumber([...wooden, ...steel], meta, tokens, cls);
   }
   if (cls === "window_schedule") {
     const elev = parseElevationTypeTables(tokens, meta);
-    if (elev.length) return elev;
+    if (elev.length) return appendOwnSheetNumber(elev, meta, tokens, cls);
     // Fallback for window sheets that use wooden-style cards
-    return parseDoorScheduleTokens(tokens, meta).map((e) => ({
+    return appendOwnSheetNumber(parseDoorScheduleTokens(tokens, meta).map((e) => ({
       ...e,
       kind: "window" as const,
       type: (e.type || "").replace(/^Door/, "Window").replace(/Door /, "Window "),
       description: (e.description || "").replace(/\bDoor\b/g, "Window"),
-    }));
+    })), meta, tokens, cls);
   }
-  if (cls === "finish_schedule") return parseFinishScheduleTokens(tokens, meta);
-  // Filename says "detail" — index sheet number as a detail target
-  if (cls === "detail") {
-    const m = meta.file_name.toUpperCase().match(/\b([A-Z]\d{4,5})\b/);
-    if (m) {
-      return [{
-        tag: m[1],
-        kind: "detail",
-        description: meta.file_name.replace(/\.pdf$/i, ""),
-        type: "Detail sheet",
-        source_sheet: meta.sheet_id,
-        source_title: meta.file_name.replace(/\.pdf$/i, ""),
-        source_bbox: { x: 0, y: 0, w: 400, h: 300 },
-      }];
-    }
+  if (cls === "finish_schedule") {
+    return appendOwnSheetNumber(parseFinishScheduleTokens(tokens, meta), meta, tokens, cls);
   }
-  return [];
+  const own = sheetOwnNumberEntry(meta, tokens, cls);
+  return own ? [own] : [];
 }
 
 /** Merge many sheet extracts into a tag → entry map (richest + best source wins). */
@@ -1080,6 +1377,46 @@ export function finishesLegendEntries(
   return out;
 }
 
+function scheduleSheetKeyMatch(sheetId: string, entry: ScheduleKbEntry): boolean {
+  if (!sheetId) return true;
+  const want = sheetId.trim().toLowerCase().replace(/#\d+$/, "");
+  const sid = (entry.source_sheet || "").trim().toLowerCase().replace(/#\d+$/, "");
+  const st = (entry.source_title || "").trim().toLowerCase();
+  const base = want.replace(/\.pdf$/i, "");
+  const sidBase = sid.replace(/\.pdf$/i, "");
+  return sid === want || sid.includes(base) || base.includes(sidBase)
+    || st.includes(base) || base.includes(st.replace(/\.pdf$/i, ""));
+}
+
+/**
+ * Best finish-schedule row for a detected plan room — used to highlight the space
+ * name on the source PDF in the floating reference viewer.
+ */
+export function lookupScheduleRoomHighlight(
+  kb: Map<string, ScheduleKbEntry> | Record<string, ScheduleKbEntry> | null | undefined,
+  room: string,
+  opts?: { sheetId?: string; tag?: string; sheetFloor?: string },
+): ScheduleKbEntry | null {
+  if (!kb || !room?.trim()) return null;
+  const roomName = room.trim();
+  const tag = (opts?.tag || "").trim().toUpperCase();
+  const sheetFloor = (opts?.sheetFloor || "").trim();
+  const list: ScheduleKbEntry[] = kb instanceof Map ? [...kb.values()] : Object.values(kb || {});
+
+  let best: ScheduleKbEntry | null = null;
+  let bestScore = 0;
+  for (const e of list) {
+    if (e.kind !== "finish" || !e.room_name?.trim()) continue;
+    if (!scheduleSheetKeyMatch(opts?.sheetId || "", e)) continue;
+    let sc = roomMatchScore(e.room_name, roomName);
+    if (tag && e.tag?.toUpperCase() === tag) sc += 12;
+    if (sheetFloor && e.floors) sc += floorKeyMatch(sheetFloor, e.floors) * 0.35;
+    if (e.space_bbox) sc += 8;
+    if (sc > bestScore) { best = e; bestScore = sc; }
+  }
+  return bestScore >= ROOM_MATCH_FUZZY_MIN ? best : null;
+}
+
 /** Room + floor scoped schedule lookup — prefers finish rows for the detected room/plan sheet. */
 export function lookupScheduleKbForRoom(
   kb: Map<string, ScheduleKbEntry> | Record<string, ScheduleKbEntry> | null | undefined,
@@ -1114,12 +1451,15 @@ export function lookupScheduleKbForRoom(
   let bestScore = 0;
   for (const e of list) {
     if (!e?.tag || !tagSet.has(String(e.tag).toUpperCase())) continue;
-    let sc = e.description?.length || 0;
+    let sc = (e.description?.length || 0) * 0.05;
     if (roomName) {
-      if (roomKeyMatch(e.room_name || "", roomName)) sc += 120;
-      else if (e.room_name) sc -= 40;
+      if (e.room_name) {
+        const rms = roomMatchScore(e.room_name, roomName);
+        if (rms >= 65) sc += 200 + rms;
+        else sc -= 50;
+      }
     }
-    if (floorName && e.floors) sc += floorKeyMatch(floorName, e.floors);
+    if (floorName && e.floors) sc += floorKeyMatch(floorName, e.floors) * 1.5;
     if (sc > bestScore) { best = e; bestScore = sc; }
   }
   if (best && bestScore >= 40) return best;
@@ -1136,9 +1476,10 @@ export function lookupScheduleKbForRoom(
       const tagPart = String(key).slice(0, at);
       const roomPart = String(key).slice(at + 1).split("#")[0];
       if (!tagLookupKeys(tag).some((t) => t.toUpperCase() === tagPart.toUpperCase())) continue;
-      if (!roomKeyMatch(roomPart, roomName)) continue;
-      const rs = (e.description?.length || 0) + (e.room_name ? 20 : 0)
-        + (floorName ? floorKeyMatch(floorName, e.floors || "") : 0);
+      const rms = roomMatchScore(roomPart, roomName);
+      if (rms < 65) continue;
+      const rs = (e.description?.length || 0) * 0.05 + 200 + rms
+        + (floorName ? floorKeyMatch(floorName, e.floors || "") * 1.5 : 0);
       if (rs > bestScore) { best = e; bestScore = rs; }
     }
     if (best) return best;

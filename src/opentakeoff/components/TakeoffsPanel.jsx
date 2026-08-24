@@ -424,6 +424,10 @@ function NoFillMark() {
 function EnterSaveNumber({ name, value, min = 0, integer = false, width, onCommit }) {
   const [draft, setDraft] = useState(null);
   const commit = (raw) => {
+    if (raw.trim() === "") {
+      onCommit("");
+      return;
+    }
     const n = integer ? parseInt(raw, 10) : parseFloat(raw);
     if (!Number.isFinite(n)) return;
     onCommit(Math.max(min, n));
@@ -521,13 +525,13 @@ export function ConditionAppearanceEditor({ cond: c, onUpdateCond, onSetCondPara
         </span>
         <span className="cond-edit-unit" title="Height (ft) — the default for NEW wall traces (SF = LF × H) and the vertical-SF display on floor areas. Walls keep the height they were drawn at — select a wall to change just that one.">
           <Icon name="height" size={13} />
-          <input name="condition-height-ft" type="text" inputMode="decimal" className="cond-plain-num" value={c.height_ft ?? ""} placeholder="ft"
-            onChange={(e) => onSetCondParam("height_ft", e.target.value)} style={{ width: 44 }} />
+          <EnterSaveNumber name="condition-height-ft" value={c.height_ft ?? ""} min={0} width={44}
+            onCommit={(v) => onSetCondParam("height_ft", v)} />
         </span>
         <span className="cond-edit-unit" title="Thickness (in) — a Linear run with thickness also computes border/feature-strip SF = LF × T/12. Changing it re-flows existing linear runs.">
           <Icon name="thickness" size={13} />
-          <input name="condition-thickness-in" type="text" inputMode="decimal" className="cond-plain-num" value={c.thickness_in ?? ""} placeholder="in"
-            onChange={(e) => onSetCondParam("thickness_in", e.target.value)} style={{ width: 40 }} />
+          <EnterSaveNumber name="condition-thickness-in" value={c.thickness_in ?? ""} min={0} width={40}
+            onCommit={(v) => onSetCondParam("thickness_in", v)} />
         </span>
       </div>
       {isRow && rule()}
@@ -1056,7 +1060,7 @@ function TakeoffsPanel({
                       onCommitText={(t) => onUpdateLibMaterial(lm.id, { note: t })} />
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 5 }}>
-                    <span style={{ fontFamily: "var(--f-mono,monospace)", fontSize: 10.5, color: "var(--ink-muted)" }}>{n ? `⛓ ${n} linked line${n === 1 ? "" : "s"}` : "not linked yet"}</span>
+                    <span style={{ fontFamily: "var(--f-mono,monospace)", fontSize: 10.5, color: "var(--ink-muted)" }}>{n ? `${n} linked line${n === 1 ? "" : "s"}` : "not linked yet"}</span>
                     <div style={{ flex: 1 }} />
                     {n > 0 && (
                       <button onClick={() => onPushLibUpdate(lm.id)} title="Replace the values on every linked condition line with these library values (overrides included)"

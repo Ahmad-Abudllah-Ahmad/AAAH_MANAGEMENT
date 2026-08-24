@@ -45,7 +45,7 @@ import {
   resolveSymbolFields, hitPlanSymbol, symbolNoteKey, SYMBOL_KIND_LABEL,
 } from "../lib/planSymbols";
 import {
-  classifySheetByName, extractScheduleKbFromSheet, buildScheduleKb,
+  classifySheetByName, extractScheduleKbFromSheet, buildScheduleKb, lookupScheduleRoomHighlight,
 } from "../lib/symbolScheduleKb";
 import SymbolSourceViewer from "../components/SymbolSourceViewer.jsx";
 import { isGoogleConfigured, isSignedIn, isAllowedDomain, getAccessToken, orgDomainHint } from "../lib/google/auth.js";
@@ -69,6 +69,7 @@ import RfiPanel from "../components/RfiPanel.jsx";
 import StampPanel from "../components/StampPanel.jsx";
 import ImportSchedulePanel from "../components/ImportSchedulePanel.jsx";
 import BoqPanel from "../components/BoqPanel.jsx";
+import SummaryPanel from "../components/SummaryPanel.jsx";
 import LayersIllustratorPanel from "../components/LayersIllustratorPanel.jsx";
 import {
   addEmptyGroup,
@@ -106,7 +107,7 @@ import TakeoffFeatureGuide from "../components/TakeoffFeatureGuide.jsx";
 import WallSegmentHeightsEditor from "../components/WallSegmentHeightsEditor.jsx";
 import { segmentHeightsForShape, grossFaceFromSegments, wallSegmentRows, withSegmentHeights, concatSegmentHeightsForMerge, defaultWallHeightFt } from "../lib/wallSegmentHeights.js";
 import ShapeBoqHoverCard from "../components/ShapeBoqHoverCard.jsx";
-import { resolveShapeBoq, rowKey, detectRoomName, gatherShapeScheduleRefs, shapeQuantities, primaryQty } from "../lib/boqDetect.js";
+import { resolveShapeBoq, rowKey, detectRoomName, gatherShapeScheduleRefs, shapeQuantities, primaryQty, floorLabelFromSheetId } from "../lib/boqDetect.js";
 import { parseOpeningSize, openingsDeductSf, openingsDeductSfLinear, netWallFaceSf, openingDimsFromCutoutPx, bboxIntersectRing } from "../lib/wallOpenings.js";
 import { queryChat, finishForRoom, sheetKeyForCitation, buildProjectChatContext, buildLiveCountsSummary, answerFromLiveDetections, resolveChatAnswer } from "../lib/rag.js";
 import { priceMaskRow, pricedGrandTotals, pricedConditionTotals } from "../lib/pricing.js";
@@ -127,6 +128,7 @@ import { aiConfig, isAiConfigured } from "../lib/ai.js";
 import { useGoogleAuth } from "../lib/google/AuthContext.jsx";
 import { projectHomeFolderId } from "../lib/projectHome.js";
 import ThemeToggle from "../components/ThemeToggle.jsx";
+import ProjectSwitcherDropdown from "../components/ProjectSwitcherDropdown.jsx";
 // Pure data constants (render/zoom budgets, snap tuning, tool descriptors,
 // flooring starter conditions) live in lib/canvasConstants.js; the pure
 // module-scope helpers (autoRenderScale, invertCanvasPixels, uid, clamp,
@@ -228,7 +230,7 @@ const DRAWINGS_ASK_HINTS = [
   "Which electrical drawings cover fire alarm?",
   "What door tags appear on the 1st floor plan?",
 ];
-const LP_TAB_ORDER = ["files", "sheets", "markup", "stamp", "rfi"];
+const LP_TAB_ORDER = ["summary", "files", "sheets", "markup", "stamp", "rfi"];
 // Top-bar quick-access condition palette: a curated handful (≤9) of pinned
 // conditions for one-click activation without leaving the canvas. Palette holds
 // condition ids (workspace-scoped), so it persists with the annotation payload,
@@ -328,22 +330,19 @@ function EstimateValueSpark({ series, currency }) {
 function useOpenMotion(open, durationMs = 280) {
   const [shown, setShown] = useState(() => !!open);
   const [entered, setEntered] = useState(() => !!open);
+  // Re-open before the close animation finishes — keep the shell visible so rapid
+  // Summary / Files toggles never flash an empty opacity-0 panel (blank screen).
+  useLayoutEffect(() => {
+    if (open) {
+      setShown(true);
+      setEntered(true);
+    }
+  }, [open]);
   useEffect(() => {
     const reduce = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (open) {
-      setShown(true);
-      if (reduce || shown) {
-        setEntered(true);
-        return undefined;
-      }
-      let raf2 = 0;
-      const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => setEntered(true));
-      });
-      return () => {
-        window.cancelAnimationFrame(raf1);
-        window.cancelAnimationFrame(raf2);
-      };
+      if (reduce) setEntered(true);
+      return undefined;
     }
     setEntered(false);
     const id = window.setTimeout(() => setShown(false), reduce ? 0 : durationMs);
@@ -508,7 +507,7 @@ export default function TakeoffCanvas() {
   const [layerPickIds, setLayerPickIds] = useState({});
   const [layerForest, setLayerForest] = useState({});
   const layerTargetSheetRef = useRef(null);
-  const leftCanvasWork = deskTab === "markup" || deskTab === "stamp";
+  const leftCanvasWork = deskTab === "markup" || deskTab === "stamp" || deskTab === "summary";
   useEffect(() => { if (!openTabs.length) setLeftTab((cur) => (cur === "sheets" ? "files" : cur)); }, [openTabs.length]);
   const [minimapOpen, setMinimapOpen] = useState(() => {
     try { return localStorage.getItem("opentakeoff_minimap") !== "0"; } catch { return true; }
@@ -668,6 +667,8 @@ export default function TakeoffCanvas() {
   const [shapeCtxMenu, setShapeCtxMenu] = useState(null); // { x, y, shapeId } canvas-local right-click menu
   const shapeCtxMenuRef = useRef(null);
   shapeCtxMenuRef.current = shapeCtxMenu;
+  const [selectMarquee, setSelectMarquee] = useState(null); // { x0, y0, x1, y1 } box selection
+  const boxSelectRef = useRef(null);
   const [selVert, setSelVert] = useState(null);         // selected vertex index of the selected shape — Delete removes just that point
   const [wallSegmentFocus, setWallSegmentFocus] = useState(null); // surface_area segment index highlighted from panel
   const [selHole, setSelHole] = useState(null);       // selected trim hole index (holes_norm), null = outer ring
@@ -712,6 +713,10 @@ export default function TakeoffCanvas() {
   const redoStackRef = useRef([]);
   const shapesRef = useRef(shapes);
   shapesRef.current = shapes;
+  const scalesRef = useRef(scales);
+  scalesRef.current = scales;
+  const scaleSourcesRef = useRef(scaleSources);
+  scaleSourcesRef.current = scaleSources;
   function dispatchShape(cmd, { record = true, reset = false, baseShapes = null } = {}) {
     // Stamp floating-Edit draw appearance onto newly committed shapes only.
     let applied = cmd;
@@ -924,6 +929,7 @@ export default function TakeoffCanvas() {
   }, [commitMsgState]);
   const [showReport, setShowReport] = useState(false);  // Reports overlay (STACK-style breakdown + export)
   const [showBoq, setShowBoq] = useState(false);       // BOQ sidebar — floor masked data (right, opposite Files)
+  const [showSummary, setShowSummary] = useState(false); // Summary table — hierarchical floor -> type -> code -> qty
   // Auto-Takeoff sequential reveal animation applies to all sheets with masks.
   const isAiDetectFloorPlan = useCallback((sheetKey) => {
     return !!sheetKey;
@@ -1106,6 +1112,11 @@ export default function TakeoffCanvas() {
     try { return { color: HL_INKS[0], size: 14, tip: "chisel", ...JSON.parse(localStorage.getItem("opentakeoff_hl_style") || "{}") }; }
     catch { return { color: HL_INKS[0], size: 14, tip: "chisel" }; }
   });
+  const [showHlPopover, setShowHlPopover] = useState(false);
+  useEffect(() => {
+    if (tool === "highlighter") setShowHlPopover(true);
+    else setShowHlPopover(false);
+  }, [tool]);
   useEffect(() => { try { localStorage.setItem("opentakeoff_hl_style", JSON.stringify(hlStyle)); } catch { /* private mode */ } }, [hlStyle]);
   const snapRef = useRef(null);        // current snapped image point (or null)
   const snapGridsRef = useRef(new Map()); // sheetKey → {cell, map} spatial hash of vector endpoints
@@ -1238,6 +1249,11 @@ export default function TakeoffCanvas() {
 
   // page 1 keeps the bare file name (pre-paging takeoffs still load); pages 2+ → "name#page"
   const sheetKey = page > 1 ? `${active}#${page}` : active;
+  // Single-sheet mode: scale chip/calibrate always target the file on screen.
+  useEffect(() => {
+    if (sheetGroup.length || !sheetKey) return;
+    setFocusKey((fk) => (fk === sheetKey ? fk : sheetKey));
+  }, [sheetKey, sheetGroup.length]);
   // toggle a sheet in/out of the side-by-side group; first toggle from single
   // mode seeds the group with the sheet currently on screen
   const toggleInGroup = (key) => {
@@ -1887,11 +1903,10 @@ export default function TakeoffCanvas() {
         sheetsLoadedRef.current = true;
         setSheets(list);
         if (list.length) {
-          setStatus("ready");
-        } else if (!off) {
-          setStatus("empty");
-        }
-
+          if (noTabsRef.current) setStatus("ready");
+        } else setStatus("empty");
+        // decide the landing only once the annotations effect has also reported
+        // no open tabs (see hydrate) — avoids a picker→gallery flash + wasted list
         if (noTabsRef.current) setView("canvas");
       } catch (e) {
         if (!off) {
@@ -2040,9 +2055,14 @@ export default function TakeoffCanvas() {
     // empty cloud project lands on the Drive picker without flashing the gallery.
     else {
       setOpenTabs([]);
+      setActive("");
+      setPage(1);
+      setFocusKey("");
       noTabsRef.current = true;
-      setView("canvas");
-      setStatus("ready");
+      if (sheetsLoadedRef.current) {
+        setView("canvas");
+        setStatus(hasSheetsRef.current ? "ready" : "empty");
+      }
     }
     const sc = {};
     const src = {};
@@ -2228,10 +2248,16 @@ export default function TakeoffCanvas() {
   const docFor = useCallback((file) => {
     let t = pdfDocsRef.current.get(file);
     if (!t) {
-      t = store.loadPdfData(file).then((data) => pdfjsLib.getDocument({ data }));
+      t = store.loadPdfData(file).then((data) => {
+        if (!data) throw new Error(`Missing PDF data for ${file}`);
+        return pdfjsLib.getDocument({ data });
+      });
       pdfDocsRef.current.set(file, t);
     }
-    return t.then((task) => task.promise);
+    return t.then((task) => task.promise).catch((err) => {
+      pdfDocsRef.current.delete(file);
+      throw err;
+    });
   }, []);
 
   // dark toggle: flip the pixels of every rendered canvas in place — instant,
@@ -2268,7 +2294,12 @@ export default function TakeoffCanvas() {
   // no cache wipe). Only missing keys raster; the full overlay is for a group
   // with nothing painted yet (first open or a true jump to an uncached sheet).
   useEffect(() => {
-    if (!openTabs.length) return;
+    if (!openTabs.length) {
+      if (statusRef.current === "loading" || statusRef.current === "rendering") {
+        setStatus(sheets.length ? "ready" : "empty");
+      }
+      return;
+    }
     // Tabs restored before `active` is set → groupKeys is empty and we used to
     // return while status stayed "loading" forever. Land on the first tab.
     if (!groupKeys.length) {
@@ -2420,7 +2451,11 @@ export default function TakeoffCanvas() {
         canvas.style.visibility = darkModeRef.current ? "hidden" : "";
         const rt = m.pageObj.render({ canvasContext: canvas.getContext("2d"), viewport: m.viewport });
         renderTasksRef.current.set(m.key, rt);
-        await rt.promise; if (stale()) return;
+        try {
+          await rt.promise;
+        } catch (e) {
+          if (e?.name !== "RenderingCancelledException") console.warn("[render]", e);
+        }
         if (darkModeRef.current) invertCanvasPixels(canvas);   // negative view baked into pixels
         canvas.style.visibility = "";
         // Strict Mode / panel remount can swap the <canvas> mid-render — copy
@@ -2446,13 +2481,6 @@ export default function TakeoffCanvas() {
           sheetStatsRef.current.set(m.key, { segCount: segs.length >> 2, imageFrac: Math.min(1, imageArea / (m.w * m.h)) });
         }).catch(() => {
           if (stale()) return;
-          // A rejected op-list (corrupt embedded JBIG2/CCITT — exactly the class of
-          // scanned PDFs this feature serves) must not leave stats permanently
-          // unset: with no sentinel, rasterEligible and vectorViable both read
-          // false forever and oneClickAt is stuck on the vector branch showing
-          // "try again in a second" for the sheet's whole lifetime. A sentinel that
-          // reads as image-dominant/segment-empty lets the raster fallback engage
-          // instead (rasterEligible true, vectorViable false).
           sheetStatsRef.current.set(m.key, { segCount: 0, imageFrac: 1 });
         });
         // read the drawn scale note off this panel's page text (best-effort)
@@ -2513,7 +2541,7 @@ export default function TakeoffCanvas() {
         })();
       }
     })().catch((e) => {
-      if (stale() || e?.name === "RenderingCancelledException") return;
+      if (e?.name === "RenderingCancelledException") return;
       setErr(String(e.message || e));
       if (blank) setStatus("error");
     });
@@ -2531,14 +2559,32 @@ export default function TakeoffCanvas() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groupSig, hiResKeys.join(" ")]);
 
+  // Liveness watchdog: if status is stuck in "loading" or "rendering", transition to "ready"
+  useEffect(() => {
+    if (status === "loading" || status === "rendering") {
+      const timer = setTimeout(() => {
+        if (statusRef.current === "loading" || statusRef.current === "rendering") {
+          const groupKeys = sheetGroup.length ? sheetGroup : (active ? [active] : []);
+          const anyPainted = groupKeys.some((k) => sheetPainted(k) || panelCanvasRefs.current.has(k));
+          if (anyPainted || sheets.length > 0) {
+            setStatus("ready");
+          }
+        }
+      }, 1800);
+      return () => clearTimeout(timer);
+    }
+  }, [status, active, sheets.length, sheetGroup]);
+
   // Rebuild the enriched plan-symbol index whenever extracts, conditions, or
   // the project schedule knowledge-base change.
   useEffect(() => {
     setPlanSymbols(enrichSymbolsWithSchedule(buildPlanSymbolIndex(planSymbolsRawRef.current), {
       conditions,
       kb: scheduleKbRef.current,
+      sheetNames: sheets.map((s) => s.name),
+      galleryLabels,
     }));
-  }, [conditions, symbolEpoch, symbolKbEpoch]);
+  }, [conditions, symbolEpoch, symbolKbEpoch, sheets, galleryLabels]);
 
   const roomLabelsBySheet = useMemo(() => ({ ...roomLabelsRawRef.current }), [symbolEpoch]);
   const scheduleKb = useMemo(() => new Map(scheduleKbRef.current), [symbolKbEpoch]);
@@ -2610,6 +2656,38 @@ export default function TakeoffCanvas() {
     // docFor is stable (useCallback []); sheetsSig drives the scan
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheetsSig]);
+
+  // Room-label index for Auto-Takeoff floor plans — summary names must resolve even
+  // when no sheet is open on the canvas (empty-canvas default).
+  useEffect(() => {
+    if (!sheets.length) return;
+    let cancelled = false;
+    (async () => {
+      for (const { name } of sheets) {
+        if (!isAiDetectFloorPlan(name)) continue;
+        try {
+          const pdf = await docFor(name);
+          const nPages = pdf.numPages || 1;
+          for (let n = 1; n <= nPages; n++) {
+            if (cancelled) return;
+            const key = n > 1 ? `${name}#${n}` : name;
+            const page = await pdf.getPage(n);
+            const tc = await page.getTextContent();
+            const vp = page.getViewport({ scale: RENDER_SCALE });
+            setPanelImgs((prev) => (prev[key]?.w ? prev : { ...prev, [key]: { w: vp.width, h: vp.height } }));
+            if (roomLabelsRawRef.current[key]?.length) continue;
+            try {
+              const tokens = extractRegionText(tc, vp, { x0: -1e6, y0: -1e6, x1: 1e6, y1: 1e6 });
+              roomLabelsRawRef.current = { ...roomLabelsRawRef.current, [key]: extractRoomLabels(tokens) };
+              setSymbolEpoch((e) => e + 1);
+            } catch { /* best-effort */ }
+          }
+        } catch { /* best-effort */ }
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sheets, isAiDetectFloorPlan]);
 
   // ── detail view: re-render the visible region at the current zoom ───────────
   // The base panel bitmap is the fast first paint and the zoomed-out view. Once
@@ -3041,7 +3119,33 @@ export default function TakeoffCanvas() {
   // carried while events keep arriving <300ms apart, so momentum tails keep
   // panning and a fast spin keeps zooming.
   useEffect(() => {
-    const el = containerRef.current; if (!el) return;
+    if (status !== "ready") return;
+    const stage = stageRef.current;
+    const cont = containerRef.current;
+    if (!stage || !cont) return;
+    const wheelChromeSel = ".toolbar-glass-bar,.toolbar-glass-pill,.toolbar-glass-pills-row,.tool-menu-drop-panel,.tool-menu-palette-shell,.tool-menu-anchored-panel,.takeoff-sticky-panel,.canvas-left-stack,.canvas-glass-cluster,.canvas-sheets-fab,.drawings-chat-glass-trigger,.left-window,.left-panel-glass,.canvas-minimap,.canvas-zoom-bar,.canvas-hamburger-btn,.takeoffs-drawer-slot,.takeoffs-drawer-scrim,.drawings-ask-wrap,.drawings-chat-center-scrim,.left-panel-stage-scrim,.cond-edit-float,.ill-panel,[data-hover-scroll]";
+    const inRect = (x, y, r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    const wheelOnSheet = (e) => {
+      const x = e.clientX, y = e.clientY;
+      // Ignore wheels whose pointer sits outside this iframe (e.g. ADICC TopNav
+      // above the embed when the iframe still receives a focused trackpad gesture).
+      if (y < 0 || x < 0 || x > window.innerWidth || y > window.innerHeight) return false;
+      const cr = cont.getBoundingClientRect();
+      // Only the canvas workspace — never the deck toolbar / condition strip above it.
+      if (!inRect(x, y, cr)) return false;
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !stage.contains(hit)) return false;
+      if (hit.closest?.(wheelChromeSel)) return false;
+      const tb = document.querySelector(".toolbar-glass-bar");
+      if (tb && inRect(x, y, tb.getBoundingClientRect())) return false;
+      const leftCol = document.querySelector(".canvas-left-stack")?.parentElement;
+      if (leftCol && inRect(x, y, leftCol.getBoundingClientRect())) return false;
+      for (const node of document.querySelectorAll(wheelChromeSel)) {
+        const r = node.getBoundingClientRect();
+        if (inRect(x, y, r)) return false;
+      }
+      return true;
+    };
     let glide = 0, gx = 0, gy = 0, raf = 0;
     let kind = "", kindUntil = 0;   // per-burst wheel-device classification
     const wheelKind = (e) => {
@@ -3056,7 +3160,7 @@ export default function TakeoffCanvas() {
       const d = Math.abs(glide) < 0.002 ? glide : glide * 0.35;
       glide -= d;
       if (d) {
-        const r = el.getBoundingClientRect();
+        const r = cont.getBoundingClientRect();
         zoomAround(gx - r.left, gy - r.top, Math.exp(d));
       }
       if (glide) {
@@ -3065,9 +3169,13 @@ export default function TakeoffCanvas() {
       }
     };
     const onWheel = (e) => {
-      if (editingRef.current) return;   // freeze pan/zoom while the inline editor is pinned to its anchor
-      // Static hover cards (symbol / mask) scroll their own body — don't steal the wheel.
-      if (e.target?.closest?.("[data-hover-scroll]")) return;
+      if (editingRef.current) return;   // freeze pan/zoom while the inline text editor is pinned to its anchor
+      const onSheet = wheelOnSheet(e);
+      if (!onSheet) {
+        // Trackpad pinch on toolbars/rails must not zoom the sheet or the browser page.
+        if (e.ctrlKey || e.metaKey) e.preventDefault();
+        return;
+      }
       e.preventDefault();
       gestureUntilRef.current = performance.now() + GESTURE_MS;  // detail view waits for wheel quiet
       const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1;
@@ -3078,7 +3186,7 @@ export default function TakeoffCanvas() {
         return;
       }
       if (e.ctrlKey || e.metaKey) {
-        const r = el.getBoundingClientRect();
+        const r = cont.getBoundingClientRect();
         zoomAround(e.clientX - r.left, e.clientY - r.top, Math.exp(-e.deltaY * 0.01));
         return;
       }
@@ -3094,9 +3202,9 @@ export default function TakeoffCanvas() {
       gx = e.clientX; gy = e.clientY;
       if (!raf) raf = requestAnimationFrame(step);
     };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => { el.removeEventListener("wheel", onWheel); if (raf) cancelAnimationFrame(raf); };
-  }, [applyTf, scheduleSync, zoomAround]);
+    window.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    return () => { window.removeEventListener("wheel", onWheel, { capture: true }); if (raf) cancelAnimationFrame(raf); };
+  }, [applyTf, scheduleSync, zoomAround, status]);
 
   // Space = temporary pan (any tool)
   useEffect(() => {
@@ -3133,14 +3241,27 @@ export default function TakeoffCanvas() {
       const lower = e.key.toLowerCase();
       if (viewRef.current === "gallery") return;
       if (lower === "g") { setLeftTab(null); setView("gallery"); return; }
-      if (e.shiftKey && SHIFT_LETTER_TO_TOOL[e.key]) { setTool(SHIFT_LETTER_TO_TOOL[e.key]); return; }
+      if (lower === "b") {
+        if (selectedId) {
+          e.preventDefault();
+          openBoqForShape(selectedId);
+          return;
+        } else {
+          e.preventDefault();
+          setShowBoq((v) => !v);
+          return;
+        }
+      }
+      if (e.shiftKey && SHIFT_LETTER_TO_TOOL[e.key]) { e.preventDefault(); setTool(SHIFT_LETTER_TO_TOOL[e.key]); return; }
+      if (lower === "h" || lower === "p") { e.preventDefault(); setTool("pan"); return; }
+      if (lower === "v") { e.preventDefault(); setTool("select"); return; }
       const t = LETTER_TO_TOOL[lower];
-      if (t) setTool(t);
+      if (t) { e.preventDefault(); setTool(t); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tool, poly, proposal, agentProposals, activeCond, sheetGroup, sheetKey, shapes, scales]);
+  }, [tool, poly, proposal, agentProposals, activeCond, sheetGroup, sheetKey, shapes, scales, selectedId]);
   // ^ shapes/scales joined the deps with the agent accept path (the delete-handler
   //   precedent): ⏎ accept dispatches an `add` against the CURRENT array, so a
   //   shapes change with no other dep change must re-subscribe this handler.
@@ -3193,7 +3314,7 @@ export default function TakeoffCanvas() {
         // tool's points, on-screen or hidden
         else if (tool === "calibrate") { setCalib((c) => c.slice(0, -1)); }
         else if (tool === "check") { setCheck((c) => c.slice(0, -1)); }
-      } else if (e.key === "Escape") { e.preventDefault(); setWallCutoutFocus(null); if (wallCutoutFocusTimerRef.current) { clearTimeout(wallCutoutFocusTimerRef.current); wallCutoutFocusTimerRef.current = null; } if (overlapPrompt) { resolveOverlapPrompt("cancel"); } else if (wallCutoutDraftRef.current) { setWallCutoutDraft(null); if (rubberRef.current) rubberRef.current.style.display = "none"; setCommitMsg("Custom cutout cancelled."); } else if (shapeCtxMenuRef.current) { setShapeCtxMenu(null); } else if (agentOfferFnsRef.current?.pending()) { agentOfferFnsRef.current.dismiss(); } else if (symbolSourceViewRef.current) { setSymbolSourceView(null); } else if (symbolFocus) { setSymbolFocus(null); } else if (tool === "oneclick" && ocSel) { setOcSel(null); } else if (tool === "select" && selVert != null) { setSelVert(null); setSelHole(null); } else { hideCrosshair(); setPoly([]); setCalib([]); setCheck([]); setCheckStated(""); setScaleGuide(null); selectShape(null); setSelectedCutoutIds(new Set()); setMarkupDraft(null); setProposal(null); setWallProposal(null); setArmedStamp(null); setScheduleAnchor(null); resetZone(); hlRef.current = null; if (hlPathRef.current) hlPathRef.current.style.display = "none"; setTool("select"); } }
+      } else if (e.key === "Escape") { e.preventDefault(); if (showHlPopover) { setShowHlPopover(false); return; } setWallCutoutFocus(null); if (wallCutoutFocusTimerRef.current) { clearTimeout(wallCutoutFocusTimerRef.current); wallCutoutFocusTimerRef.current = null; } if (overlapPrompt) { resolveOverlapPrompt("cancel"); } else if (wallCutoutDraftRef.current) { setWallCutoutDraft(null); if (rubberRef.current) rubberRef.current.style.display = "none"; setCommitMsg("Custom cutout cancelled."); } else if (shapeCtxMenuRef.current) { setShapeCtxMenu(null); } else if (agentOfferFnsRef.current?.pending()) { agentOfferFnsRef.current.dismiss(); } else if (symbolSourceViewRef.current) { setSymbolSourceView(null); } else if (symbolFocus) { setSymbolFocus(null); } else if (tool === "oneclick" && ocSel) { setOcSel(null); } else if (tool === "select" && selVert != null) { setSelVert(null); setSelHole(null); } else { hideCrosshair(); setPoly([]); setCalib([]); setCheck([]); setCheckStated(""); setScaleGuide(null); selectShape(null); setSelectedCutoutIds(new Set()); setMarkupDraft(null); setProposal(null); setWallProposal(null); setArmedStamp(null); setScheduleAnchor(null); resetZone(); hlRef.current = null; if (hlPathRef.current) hlPathRef.current.style.display = "none"; setTool("select"); } }
       // ⌘Z: the drawing context wins — mid-trace it still pops the last placed
       // point (with or without ⇧, matching the old behavior byte-for-byte);
       // only with no trace in progress does the command stack engage
@@ -3703,10 +3824,14 @@ export default function TakeoffCanvas() {
       }
       setSymbolFocus(null);
     }
-    // 5. open canvas — drag the paper to PAN (the instinct everyone brings from
-    // desktop takeoff tools; no need to reach for the Pan tool). The plain
-    // click (no drag) already cleared the selection above, so a stationary
-    // press costs nothing.
+    // 5. open canvas — Shift+drag draws a selection marquee; otherwise drag to pan.
+    if (tool === "select" && e.shiftKey) {
+      panRef.current = null;
+      boxSelectRef.current = { start: p, sx: e.clientX, sy: e.clientY };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+    boxSelectRef.current = { start: p, sx: e.clientX, sy: e.clientY };
     panRef.current = { sx: e.clientX, sy: e.clientY, ox: tfRef.current.x, oy: tfRef.current.y };
     e.currentTarget.setPointerCapture(e.pointerId);
     if (containerRef.current) containerRef.current.style.cursor = "grabbing";
@@ -4220,6 +4345,12 @@ export default function TakeoffCanvas() {
       }
       return;
     }
+    if (boxSelectRef.current && (e.shiftKey || !panRef.current)) {
+      const cur = toImage(e.clientX, e.clientY);
+      if (Math.hypot(e.clientX - boxSelectRef.current.sx, e.clientY - boxSelectRef.current.sy) > 6) {
+        setSelectMarquee({ x0: boxSelectRef.current.start[0], y0: boxSelectRef.current.start[1], x1: cur[0], y1: cur[1] });
+      }
+    }
     moveCrosshair(e);                 // full-page aim guide (draw modes), always tracks hover
     // a held draw-click that moves becomes a pan (point placement waits for up)
     if (pendingClickRef.current && !panRef.current) {
@@ -4540,6 +4671,34 @@ export default function TakeoffCanvas() {
       try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* gone */ }
       return;
     }
+    if (selectMarquee) {
+      const minX = Math.min(selectMarquee.x0, selectMarquee.x1);
+      const maxX = Math.max(selectMarquee.x0, selectMarquee.x1);
+      const minY = Math.min(selectMarquee.y0, selectMarquee.y1);
+      const maxY = Math.max(selectMarquee.y0, selectMarquee.y1);
+      const boxedIds = [];
+      for (const s of visibleShapes) {
+        const sp = panelByKey(s.sheet_id);
+        if (!sp?.img?.w || !Array.isArray(s.verts_norm)) continue;
+        const pts = s.verts_norm.map(([nx, ny]) => [nx * sp.img.w + sp.xOffset, ny * sp.img.h]);
+        const sMinX = Math.min(...pts.map((pt) => pt[0]));
+        const sMaxX = Math.max(...pts.map((pt) => pt[0]));
+        const sMinY = Math.min(...pts.map((pt) => pt[1]));
+        const sMaxY = Math.max(...pts.map((pt) => pt[1]));
+        if (sMinX <= maxX && sMaxX >= minX && sMinY <= maxY && sMaxY >= minY) {
+          boxedIds.push(s.id);
+        }
+      }
+      if (boxedIds.length) {
+        const picks = Object.fromEntries(boxedIds.map((id) => [id, true]));
+        selectShape(boxedIds[0], picks);
+      }
+      setSelectMarquee(null);
+      boxSelectRef.current = null;
+      try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* gone */ }
+      return;
+    }
+    boxSelectRef.current = null;
     if (panRef.current) {
       panRef.current = null;
       setTf({ ...tfRef.current });   // sync once at end
@@ -4636,6 +4795,59 @@ export default function TakeoffCanvas() {
     setScaleSources((s) => ({ ...s, [pv.key]: pv.source }));
     showScaleGuide(pv.key, pv.upp, STANDARD_SCALES.find((x) => Math.abs(x.upp - pv.upp) < 1e-9)?.label || pv.source);
   }
+
+  async function applyAutoscale(key, { force = false } = {}) {
+    const mayApply = () => {
+      if (force) return true;
+      if (scalesRef.current[key] != null) return false;
+      const src = scaleSourcesRef.current[key];
+      return !(src === "standard" || src === "calibrated" || src === "detected");
+    };
+    if (!mayApply()) return;
+    let det = detectedScales[key];
+    if (!det) {
+      const pageObj = pageObjsRef.current.get(key);
+      const rs = renderScalesRef.current.get(key);
+      if (pageObj && rs != null) {
+        try {
+          const tc = await pageObj.getTextContent();
+          const vp = pageObj.getViewport({ scale: rs });
+          det = detectScale(tc, vp);
+          if (det) setDetectedScales((d) => (d[key]?.label === det.label ? d : { ...d, [key]: det }));
+        } catch { /* best-effort */ }
+      }
+    }
+    if (!mayApply()) return;
+    if (det) {
+      rescaleSheet(key, det.upp);
+      setScaleSources((s) => ({ ...s, [key]: "autoscale" }));
+      showScaleGuide(key, det.upp, det.label);
+      setCommitMsg(`Autoscale — ${det.label}. Change it anytime from the scale menu.`);
+      return;
+    }
+    const fbLabel = units === "metric" ? "1:100" : '1/8" = 1\'-0"';
+    const fb = STANDARD_SCALES.find((s) => s.label === fbLabel);
+    if (fb) {
+      if (!mayApply()) return;
+      rescaleSheet(key, fb.upp);
+      setScaleSources((s) => ({ ...s, [key]: "autoscale" }));
+      showScaleGuide(key, fb.upp, fb.label);
+      setCommitMsg(`Autoscale — applied ${fb.label} as default. Change it if your plan uses a different scale.`);
+      return;
+    }
+    setCommitMsg("Autoscale couldn't detect a scale — pick one from Standard or calibrate two points.");
+  }
+
+  const autoscaleTriedRef = useRef(new Set());
+  useEffect(() => {
+    if (status !== "ready" || !focusPanel?.key) return;
+    const key = focusPanel.key;
+    if (scales[key] != null || autoscaleTriedRef.current.has(key)) return;
+    const src = scaleSources[key];
+    if (src === "standard" || src === "calibrated" || src === "detected") return;
+    autoscaleTriedRef.current.add(key);
+    void applyAutoscale(key);
+  }, [status, focusPanel?.key, scales, scaleSources]);
 
   function applyCalibration() {
     const feet = calInputToFeet(parseFloat(pendingLen), units);   // metric users type meters; stored scale stays feet
@@ -6372,10 +6584,13 @@ export default function TakeoffCanvas() {
     setCommitMsg(`Pasted ${made.length} takeoff${made.length === 1 ? "" : "s"}${cross ? ` onto ${labelFor(tp)}` : ""} — drag to position.`);
   }
   function duplicateSelected() {
-    if (shapeIsLocked(selectedId)) return;
-    const sel = shapes.find((s) => s.id === selectedId);
-    if (!sel) { setCommitMsg("Select a takeoff to duplicate."); return; }
-    clipRef.current = [clipEntry(sel)];
+    const live = shapesRef.current;
+    const picks = Object.keys(layerPickIds).filter((id) => live.some((s) => s.id === id));
+    const targetIds = picks.length > 0 ? picks : (selectedId ? [selectedId] : []);
+    const validIds = targetIds.filter((id) => !shapeIsLocked(id));
+    if (!validIds.length) { setCommitMsg("Select a takeoff to duplicate."); return; }
+    const targets = live.filter((s) => validIds.includes(s.id));
+    clipRef.current = targets.map((s) => clipEntry(s));
     pasteClipboard();
   }
   // Mirror the selected shape about its own bbox center — an isometry, so SF/LF
@@ -6391,6 +6606,53 @@ export default function TakeoffCanvas() {
       type: "geom", id: sel.id, editKind: "vertex",
       verts_norm: vn, computed: recomputeShape({ ...sel, verts_norm: vn }), prev: geomSnapshot(sel),
     });
+  }
+  function subtractSelectedShapes() {
+    const live = shapesRef.current;
+    const picks = Object.keys(layerPickIds).filter((id) => live.some((s) => s.id === id));
+    const targetIds = picks.length > 1 ? picks : (selectedId ? [selectedId] : []);
+    if (targetIds.length < 2) {
+      setCommitMsg("Select at least 2 overlapping shapes to subtract.");
+      return;
+    }
+    const selected = live.filter((s) => targetIds.includes(s.id) && !shapeIsLocked(s.id));
+    if (selected.length < 2) return;
+
+    // Sort by area descending — base is the largest polygon, cutters are the smaller ones
+    const sorted = [...selected].sort((a, b) => (b.computed?.area_sf || 0) - (a.computed?.area_sf || 0));
+    const base = sorted[0];
+    const cutters = sorted.slice(1);
+
+    const sp = panelByKey(base.sheet_id);
+    if (!sp?.img?.w || !sp?.img?.h) return;
+
+    let holes_norm = base.holes_norm ? base.holes_norm.map((h) => h.map((v) => [...v])) : [];
+    const toDeleteIds = [];
+
+    for (const cutter of cutters) {
+      if (cutter.sheet_id !== base.sheet_id) continue;
+      // Add cutter ring to base's holes
+      holes_norm.push(cutter.verts_norm.map((v) => [...v]));
+      toDeleteIds.push(cutter.id);
+    }
+
+    if (toDeleteIds.length) {
+      // 1. Update base shape with holes
+      dispatchShape({
+        type: "geom",
+        id: base.id,
+        editKind: "vertex",
+        verts_norm: base.verts_norm,
+        holes_norm,
+        computed: recomputeShape({ ...base, holes_norm }),
+        prev: geomSnapshot(base),
+      });
+      // 2. Delete the cutter shapes
+      dispatchShape({ type: "delete", ids: toDeleteIds });
+      // 3. Keep base shape selected
+      selectShape(base.id);
+      setCommitMsg(`Subtracted ${toDeleteIds.length} void${toDeleteIds.length === 1 ? "" : "s"} from ${base.room || "area"}`);
+    }
   }
   // ── markup (cloud / callout / text) — annotations, not measurements ─────────
   // markupDraft holds STAGE px (so the live preview spans panels); a markup
@@ -6691,42 +6953,54 @@ export default function TakeoffCanvas() {
   // centers once the panel has non-zero img.w. If already open, center inline.
   function centerOnMarkup(m) {
     const sp = panelByKey(m.sheet_id);
-    if (!sp || !sp.img.w) return false;
+    if (!sp || !sp.img || !sp.img.w || !sp.img.h) return false;
     let anchor;
     if (m.type === "highlight" && Array.isArray(m.pts) && m.pts.length) anchor = m.pts[Math.floor((m.pts.length - 1) / 2)];
     else if ((m.type === "cloud" || m.type === "highlight") && m.rect) anchor = [(m.rect[0][0] + m.rect[1][0]) / 2, (m.rect[0][1] + m.rect[1][1]) / 2];
     else if (m.type === "callout") anchor = m.at || m.target;
     else if (m.type === "arrow" && m.from && m.to) anchor = [(m.from[0] + m.to[0]) / 2, (m.from[1] + m.to[1]) / 2];
     else anchor = m.at;   // text + bubble
-    if (!anchor) return false;
+    if (!anchor || !Number.isFinite(anchor[0]) || !Number.isFinite(anchor[1])) return false;
     const el = containerRef.current;
     if (!el) return false;
     const r = el.getBoundingClientRect();
-    const scale = tfRef.current.scale;
+    if (!r.width || !r.height) return false;
+    const curScale = Number.isFinite(tfRef.current.scale) ? tfRef.current.scale : 1;
     const sx = anchor[0] * sp.img.w + sp.xOffset, sy = anchor[1] * sp.img.h;
-    setTfNow({ x: r.width / 2 - sx * scale, y: r.height / 2 - sy * scale, scale });
+    const nextX = r.width / 2 - sx * curScale;
+    const nextY = r.height / 2 - sy * curScale;
+    if (!Number.isFinite(nextX) || !Number.isFinite(nextY) || !Number.isFinite(curScale)) return false;
+    setTfNow({ x: nextX, y: nextY, scale: curScale });
     selectMarkup(m.id);
     return true;
   }
   function centerOnShape(s) {
     const sp = panelByKey(s.sheet_id);
-    if (!sp || !sp.img.w) return false;
+    if (!sp || !sp.img || !sp.img.w || !sp.img.h) return false;
     const verts = s.verts_norm || [];
     if (!verts.length) return false;
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const [nx, ny] of verts) {
+      if (typeof nx !== "number" || typeof ny !== "number" || isNaN(nx) || isNaN(ny)) continue;
       const x = nx * sp.img.w + sp.xOffset, y = ny * sp.img.h;
       x0 = Math.min(x0, x); y0 = Math.min(y0, y);
       x1 = Math.max(x1, x); y1 = Math.max(y1, y);
     }
+    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return false;
     const el = containerRef.current;
     if (!el) return false;
     const r = el.getBoundingClientRect();
-    const minSpan = s.measure_role === "count" ? 48 : 1;
-    const w = Math.max(x1 - x0, minSpan), h = Math.max(y1 - y0, minSpan);
+    if (!r.width || !r.height) return false;
+    const minSpan = s.measure_role === "count" ? 48 : 10;
+    const w = Math.max(x1 - x0, minSpan);
+    const h = Math.max(y1 - y0, minSpan);
     const pad = 72;
-    const scale = clamp(Math.min((r.width - pad) / w, (r.height - pad) / h, 2.25));
-    setTfNow({ x: (r.width - w * scale) / 2 - x0 * scale, y: (r.height - h * scale) / 2 - y0 * scale, scale });
+    const rawScale = Math.min((r.width - pad) / w, (r.height - pad) / h, 2.25);
+    const scale = Number.isFinite(rawScale) && rawScale > 0 ? clamp(rawScale) : 1;
+    const nextX = (r.width - w * scale) / 2 - x0 * scale;
+    const nextY = (r.height - h * scale) / 2 - y0 * scale;
+    if (!Number.isFinite(nextX) || !Number.isFinite(nextY) || !Number.isFinite(scale)) return false;
+    setTfNow({ x: nextX, y: nextY, scale });
     selectShape(s.id);
     revealSheetInFilesSidebar(s.sheet_id);
     return true;
@@ -6876,13 +7150,48 @@ export default function TakeoffCanvas() {
     setShapeBoqHover((h) => (h?.id === shapeId ? null : h));
     shapeBoqHoverStickyRef.current = false;
   }
+  function setShapeManualRate(shapeId, rateVal) {
+    const key = rowKey(shapeId);
+    const s = shapes.find((x) => x.id === shapeId);
+    setBoqLines((prev) => {
+      const i = prev.findIndex((l) => l.id === key);
+      if (i >= 0) {
+        const next = prev.slice();
+        next[i] = { ...next[i], rate: rateVal };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          id: key,
+          manual: false,
+          sheet_id: s?.sheet_id || "",
+          condition_id: s?.condition_id || "",
+          shape_id: shapeId,
+          room: "",
+          description: "",
+          notes: "",
+          unit: "",
+          qty_override: "",
+          rate: rateVal,
+        },
+      ];
+    });
+  }
   function openBoqForShape(shapeId) {
     const s = shapes.find((x) => x.id === shapeId);
     setShowBoq(true);
     setBoqFocusShapeId(shapeId);
     setShapeBoqFocus(null);
     shapeBoqPinPosRef.current = null;
-    if (s) centerOnShape(s);
+    if (s) {
+      if (!panelKeySet.has(s.sheet_id)) {
+        pendingFlyShapeRef.current = shapeId;
+        openSheets([s.sheet_id], false);
+      } else {
+        centerOnShape(s);
+      }
+    }
     setShapeBoqHover(null);
     shapeBoqHoverStickyRef.current = false;
   }
@@ -6922,23 +7231,21 @@ export default function TakeoffCanvas() {
     setPoly([]);
   }
   function deleteSelected() {
+    const live = shapesRef.current;
+    const picks = Object.keys(layerPickIds).filter((id) => live.some((s) => s.id === id));
+    const targetIds = picks.length > 0 ? picks : (selectedId ? [selectedId] : []);
     const cutIds = [...selectedCutoutIds].filter((id) => !shapeIsLocked(id));
-    if (cutIds.length > 1) {
-      dispatchShape({ type: "delete", ids: cutIds });
+    const allToDelete = [...new Set([...cutIds, ...targetIds])].filter((id) => !shapeIsLocked(id));
+    if (allToDelete.length > 0) {
+      dispatchShape({ type: "delete", ids: allToDelete });
       setSelectedCutoutIds(new Set());
+      setLayerPickIds({});
       setSelectedId(null);
       setCutoutChecks((m) => {
         const next = { ...m };
-        for (const id of cutIds) delete next[id];
+        for (const id of allToDelete) delete next[id];
         return next;
       });
-      return;
-    }
-    if (selectedId && !shapeIsLocked(selectedId)) {
-      dispatchShape({ type: "delete", ids: [selectedId] });
-      setSelectedCutoutIds((prev) => { const n = new Set(prev); n.delete(selectedId); return n; });
-      setCutoutChecks((m) => { const n = { ...m }; delete n[selectedId]; return n; });
-      setSelectedId(null);
     }
   }
   // Wall cutout → openings[] face deduct (W × H). Floor cutouts still punch holes_norm.
@@ -7150,6 +7457,22 @@ export default function TakeoffCanvas() {
   }
   function reassignSelected(condId) { if (selectedId && !shapeIsLocked(selectedId)) dispatchShape({ type: "reassign", ids: [selectedId], condition_id: condId }); }
   function reassignSelectedLabel(value) { if (selectedId && !shapeIsLocked(selectedId)) dispatchShape({ type: "label", ids: [selectedId], value }); }   // Select-tool single-shape re-label (#111) — value "" / null clears it; label commands never stamp
+  function setShapeHeightFt(shapeId, hFt) {
+    const s = shapesRef.current.find((x) => x.id === shapeId);
+    if (!s || shapeIsLocked(shapeId)) return;
+    const height_ft = Number(hFt) || 0;
+    const computed = recomputeShape({ ...s, height_ft, height_override: true });
+    dispatchShape({
+      type: "geom",
+      id: shapeId,
+      editKind: "vertex",
+      height_ft,
+      height_override: true,
+      verts_norm: s.verts_norm,
+      computed,
+      prev: geomSnapshot(s),
+    });
+  }
   function layerGroupIdsFor(shapeId) {
     if (!shapeId) return [];
     const p = parentOf(layerForest, shapeId);
@@ -7231,6 +7554,7 @@ export default function TakeoffCanvas() {
       selectShape(shapeIds[0], picks);
       setFocusKey(sk || focusKey);
       setTool("select");
+      flyToShape(shapeIds[0]);
     } else {
       selectShape(null);
     }
@@ -7244,10 +7568,15 @@ export default function TakeoffCanvas() {
   }
   function toggleHideIds(ids, hidden) {
     const { shapeIds, groupIds, sheetIds } = expandLayerIds(ids);
+    let shouldHide = typeof hidden === "boolean" ? hidden : undefined;
     setHiddenShapeIds((h) => {
       const next = { ...h };
-      for (const id of [...shapeIds, ...sheetIds]) {
-        if (hidden) next[id] = true;
+      if (shouldHide === undefined) {
+        const allHidden = shapeIds.length > 0 && shapeIds.every((id) => h[id]);
+        shouldHide = !allHidden;
+      }
+      for (const id of [...ids, ...shapeIds, ...sheetIds]) {
+        if (shouldHide) next[id] = true;
         else delete next[id];
       }
       return next;
@@ -7255,17 +7584,23 @@ export default function TakeoffCanvas() {
     if (groupIds.length) {
       setLayerForest((g) => {
         let next = g;
-        for (const id of groupIds) next = setGroupFlag(next, id, "hidden", hidden);
+        const flag = shouldHide !== undefined ? shouldHide : (typeof hidden === "boolean" ? hidden : true);
+        for (const id of groupIds) next = setGroupFlag(next, id, "hidden", flag);
         return next;
       });
     }
   }
   function toggleLockIds(ids, locked) {
     const { shapeIds, groupIds, sheetIds } = expandLayerIds(ids);
+    let shouldLock = typeof locked === "boolean" ? locked : undefined;
     setLockedShapeIds((h) => {
       const next = { ...h };
-      for (const id of [...shapeIds, ...sheetIds]) {
-        if (locked) next[id] = true;
+      if (shouldLock === undefined) {
+        const allLocked = shapeIds.length > 0 && shapeIds.every((id) => h[id]);
+        shouldLock = !allLocked;
+      }
+      for (const id of [...ids, ...shapeIds, ...sheetIds]) {
+        if (shouldLock) next[id] = true;
         else delete next[id];
       }
       return next;
@@ -7273,7 +7608,8 @@ export default function TakeoffCanvas() {
     if (groupIds.length) {
       setLayerForest((g) => {
         let next = g;
-        for (const id of groupIds) next = setGroupFlag(next, id, "locked", locked);
+        const flag = shouldLock !== undefined ? shouldLock : (typeof locked === "boolean" ? locked : true);
+        for (const id of groupIds) next = setGroupFlag(next, id, "locked", flag);
         return next;
       });
     }
@@ -8234,16 +8570,57 @@ export default function TakeoffCanvas() {
     const v = raw === "" ? null : Math.max(0, parseFloat(raw) || 0);
     updateCond({ [field]: v });
     setShapes((ss) => ss.map((s) => {
-      // height: existing walls KEEP their drawn height (the condition H only
-      // seeds new traces — Michael: 4-ft wainscot stays 4 ft when the next
-      // wall goes full height). Thickness still re-flows linears live.
+      // height: existing walls without a manual override will now track the
+      // condition H. Thickness still re-flows linears live.
       if (s.condition_id !== activeCond) return s;
-      if (!(field === "thickness_in" && s.measure_role === "linear")) return s;
+
       const sp = panelByKey(s.sheet_id);
       const u = uppFor(s.sheet_id) || 0;
-      const lpts = s.verts_norm.map(([nx, ny]) => [nx * sp.img.w, ny * sp.img.h]);
-      const LF = openLen(s.curved ? flattenCurve(lpts) : lpts) * u;
-      return { ...s, computed: { perimeter_lf: +LF.toFixed(2), area_sf: v > 0 ? +((LF * v) / 12).toFixed(2) : 0 } };
+
+      if (field === "thickness_in" && s.measure_role === "linear") {
+        const lpts = s.verts_norm.map(([nx, ny]) => [nx * sp.img.w, ny * sp.img.h]);
+        const LF = openLen(s.curved ? flattenCurve(lpts) : lpts) * u;
+        return { ...s, computed: { perimeter_lf: +LF.toFixed(2), area_sf: v > 0 ? +((LF * v) / 12).toFixed(2) : 0 } };
+      }
+
+      if (field === "height_ft") {
+        if (s.measure_role === "wall_area" && !s.height_override) {
+          const h = v || 0;
+          const pts = s.verts_norm.map(([nx, ny]) => [nx * sp.img.w, ny * sp.img.h]);
+          const met = closedMetrics(pts);
+          let areaPx = met.area;
+          let perimPx = met.perim;
+          if (Array.isArray(s.holes_norm) && s.holes_norm.length) {
+            for (const hole of s.holes_norm) {
+              const hp = hole.map(([nx, ny]) => [nx * sp.img.w, ny * sp.img.h]);
+              areaPx -= ringArea(hp);
+              perimPx += closedMetrics(hp).perim;
+            }
+            areaPx = Math.max(0, areaPx);
+          }
+          const footprint_sf = +(areaPx * u * u).toFixed(2);
+          const perimeter_lf = +(perimPx * u).toFixed(2);
+          const gross_face_sf = +(perimeter_lf * h).toFixed(2);
+          const opening_sf = openingsDeductSf(s.openings);
+          const wall_face_sf = netWallFaceSf(gross_face_sf, s.openings);
+          const volume_cf = +(footprint_sf * h).toFixed(2);
+          return {
+            ...s,
+            computed: { area_sf: wall_face_sf, footprint_sf, wall_face_sf, volume_cf, perimeter_lf, gross_face_sf, opening_sf }
+          };
+        }
+        if (s.measure_role === "surface_area") {
+          const pts = s.verts_norm.map(([nx, ny]) => [nx * sp.img.w, ny * sp.img.h]);
+          const segHs = segmentHeightsForShape(s, v || 0);
+          const closedLoop = !!(s.origin?.closed_loop);
+          const { perimeter_lf: LF, gross_face_sf, avg_height_ft } = grossFaceFromSegments(pts, segHs, u, closedLoop);
+          const opening_sf = openingsDeductSfLinear(s.openings, LF, avg_height_ft);
+          const area_sf = +Math.max(0, gross_face_sf - opening_sf).toFixed(2);
+          return { ...s, computed: { area_sf, perimeter_lf: LF, gross_face_sf, opening_sf } };
+        }
+      }
+
+      return s;
     }));
   };
   // "Undo last shape" (toolbar/⌫) is NOT ⌘Z: it stays what it always was — a
@@ -8415,7 +8792,8 @@ export default function TakeoffCanvas() {
         return { ...next, computed: recomputeShape(next) };
       }
       const v = Math.max(0, parseFloat(raw) || 0);
-      const n = Math.max(0, (s.verts_norm?.length || 0) - 1);
+      const closed = !!(s.origin?.closed_loop);
+      const n = Math.max(0, (s.verts_norm?.length || 0) - (closed ? 0 : 1));
       let next = { ...s, height_ft: v, height_override: true };
       if (s.measure_role === "surface_area" && n > 0) {
         next = withSegmentHeights(next, Array(n).fill(v));
@@ -8747,6 +9125,9 @@ export default function TakeoffCanvas() {
     }
     if ("height_ft" in rest && sel) {
       const v = rest.height_ft;
+      if (sel.measure_role === "surface_area") {
+        updateCondById(sel.condition_id, { height_ft: v });
+      }
       delete rest.height_ft;
       if (selectedId === sel.id) {
         if (v == null || v === "") clearShapeHeight();
@@ -8766,7 +9147,8 @@ export default function TakeoffCanvas() {
             delete next.segment_heights_ft;
             return { ...next, computed: recomputeShape(next) };
           }
-          const n = Math.max(0, (s.verts_norm?.length || 0) - 1);
+          const closed = !!(s.origin?.closed_loop);
+          const n = Math.max(0, (s.verts_norm?.length || 0) - (closed ? 0 : 1));
           let next = { ...s, height_ft: Math.max(0, Number(v) || 0), height_override: true };
           if (s.measure_role === "surface_area" && n > 0) {
             next = withSegmentHeights(next, Array(n).fill(Math.max(0, Number(v) || 0)));
@@ -8789,6 +9171,12 @@ export default function TakeoffCanvas() {
   const applyFloatCondParam = (field, raw) => {
     const v = raw === "" ? null : Math.max(0, parseFloat(raw) || 0);
     applyFloatCondEdit({ [field]: v });
+  };
+  // Height / thickness share one condition value — keep the docked Takeoffs row
+  // and the floating Condition editor on the same live parameters.
+  const syncFloatCondParam = (field, raw) => {
+    if (field === "height_ft" || field === "thickness_in") setCondParam(field, raw);
+    else applyFloatCondParam(field, raw);
   };
   const applyFloatAssignAttr = (colId, v) => {
     const sel = selectedId ? shapesRef.current.find((s) => s.id === selectedId) : null;
@@ -8822,8 +9210,7 @@ export default function TakeoffCanvas() {
 
   const RAIL_ICO = { size: 15, strokeWidth: 1.5 };
   const railBtn = (onClick, icon, label, isOn, extraClass = "") => (
-    <button type="button" className={`canvas-circle-btn${isOn ? " is-on" : ""}${extraClass ? ` ${extraClass}` : ""}`} onClick={onClick} data-tip={label} aria-label={label}
-      style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 32, height: 32, minWidth: 32, minHeight: 32, padding: 0, border: "none", background: "transparent", color: "inherit", cursor: "pointer", flexShrink: 0, boxShadow: "none" }}>
+    <button type="button" className={`canvas-circle-btn${isOn ? " is-on" : ""}${extraClass ? ` ${extraClass}` : ""}`} onClick={onClick} data-tip={label} aria-label={label}>
       {icon}
     </button>
   );
@@ -8837,7 +9224,6 @@ export default function TakeoffCanvas() {
       onClick={() => setTool(t.id)}
       data-tip={`${t.label} · ${t.shortcut}`}
       aria-label={`${t.label} (${t.shortcut})`}
-      style={{ position: "relative", display: "inline-flex", alignItems: "center", justifyContent: "center", width: 32, height: 32, minWidth: 32, minHeight: 32, padding: 0, border: "none", background: "transparent", color: "inherit", cursor: "pointer", flexShrink: 0, boxShadow: "none" }}
     >
       <Icon name={t.icon} size={17} />
       <span className="canvas-rail-kbd" aria-hidden="true">{t.shortcut}</span>
@@ -9212,10 +9598,11 @@ export default function TakeoffCanvas() {
   // red dashed = unset ("you can't trace yet"), green = set, warning = the
   // plan notes a different scale than the one you picked
   const scaleDet = detectedScales[focusPanel.key];
-  const scaleMismatch = !!(unitsPerPx && stdValue && scaleDet && Math.abs(scaleDet.upp - unitsPerPx) > 1e-9);
-  const scaleFace = !unitsPerPx ? "Set scale…" : `${scaleMismatch ? "≠" : "✓"} ${stdValue || "custom"}`;
+  const autoscaleOn = scaleSources[focusPanel.key] === "autoscale";
+  const scaleMismatch = !!(unitsPerPx && stdValue && scaleDet && !autoscaleOn && Math.abs(scaleDet.upp - unitsPerPx) > 1e-9);
+  const scaleFace = !unitsPerPx ? "Autoscale" : autoscaleOn ? "✓ Autoscale" : `${scaleMismatch ? "≠" : "✓"} ${stdValue || "custom"}`;
   const scaleFaceStyle = !unitsPerPx
-    ? { border: "1px dashed var(--c-danger)", color: "var(--c-danger)" }
+    ? { border: "1px solid var(--c-positive)", color: "var(--c-positive)" }
     : scaleMismatch
       ? { border: "1px solid var(--c-warning)", color: "var(--c-warning)" }
       : { border: "1px solid var(--c-positive)", color: "var(--c-positive)" };
@@ -9225,8 +9612,18 @@ export default function TakeoffCanvas() {
   const scaleItems = [];
   // one-step revert after a rescale that changed committed quantities on this
   // sheet — the oops-hatch for a mistyped recalibrate (ephemeral, one slot)
-  scaleItems.push({ id: "calibrate", icon: "measure", label: "Calibrate two points…", title: "Calibrate — click two points of a known dimension", active: tool === "calibrate", onSelect: () => setTool("calibrate") });
+  scaleItems.push({ id: "calibrate", icon: "measure", label: "Set custom scale", title: "Calibrate — click two points of a known dimension", active: tool === "calibrate", onSelect: () => setTool("calibrate") });
   scaleItems.push({ id: "check", icon: "target", label: "Check a dimension…", shortcut: "K", title: "Check a dimension (K) — click both ends of a printed dimension string; compares the measured length against what the drawing says", active: tool === "check", onSelect: () => setTool("check") });
+  scaleItems.push("divider");
+  scaleItems.push({
+    id: "autoscale",
+    icon: "target",
+    tint: "var(--cobalt)",
+    label: "Autoscale",
+    active: autoscaleOn || !unitsPerPx,
+    title: "Detect the scale from the plan title block and apply it automatically. You can change it anytime from Standard or Calibrate.",
+    onSelect: () => { void applyAutoscale(focusPanel.key, { force: true }); },
+  });
   scaleItems.push("divider");
   if (prevScale && prevScale.key === focusPanel.key && scales[focusPanel.key] !== prevScale.upp) {
     const wasLabel = STANDARD_SCALES.find((x) => Math.abs(x.upp - prevScale.upp) < 1e-9)?.label
@@ -9256,7 +9653,7 @@ export default function TakeoffCanvas() {
     });
   }
   scaleItems.push({ section: "Standard" });
-  for (const s of STANDARD_SCALES) scaleItems.push({ id: s.label, label: s.label, active: stdValue === s.label, onSelect: () => { rescaleSheet(focusPanel.key, s.upp); setScaleSources((sc) => ({ ...sc, [focusPanel.key]: "standard" })); showScaleGuide(focusPanel.key, s.upp, s.label); } });
+  for (const s of STANDARD_SCALES) scaleItems.push({ id: s.label, label: s.label, active: !autoscaleOn && stdValue === s.label, onSelect: () => { rescaleSheet(focusPanel.key, s.upp); setScaleSources((sc) => ({ ...sc, [focusPanel.key]: "standard" })); showScaleGuide(focusPanel.key, s.upp, s.label); } });
   scaleItems.push({ note: "Remembered per sheet." });
 
   // One-Click fill sensitivity — lives in the render menu now, so arming
@@ -9313,6 +9710,7 @@ export default function TakeoffCanvas() {
       selectedIds={selectedLayerIds}
       units={units}
       sheetMatch={aiFloorSheetKeysMatch}
+      roomForShape={(s) => detectRoomName(s, boqDetectCtx, shapes) || s.room_detected || s.room || ""}
       onSelectIds={selectLayerIds}
       onToggleHideIds={toggleHideIds}
       onToggleLockIds={toggleLockIds}
@@ -9347,6 +9745,17 @@ export default function TakeoffCanvas() {
           {/* Tools — icon row + Auto-Takeoff / Takeoff Tool Palette */}
           <div className="toolbar-glass-pill" style={{ display: "flex", alignItems: "center", overflow: "visible", borderRadius: 14, padding: "4px 10px", gap: 8, whiteSpace: "nowrap" }}>
             
+            {/* Project Switcher */}
+            {isSupabaseConfigured() && (
+              <>
+                <ProjectSwitcherDropdown
+                  currentProjectName={projectName}
+                  onProjectNameChange={setProjectName}
+                />
+                <div className="toolbar-glass-divider" style={{ width: 1, alignSelf: "stretch", margin: "4px 0" }} />
+              </>
+            )}
+
             {/* Mode */}
             <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
               <button type="button" onClick={() => setTool("select")} data-tip="Select · V" aria-label="Select · V"
@@ -9357,7 +9766,6 @@ export default function TakeoffCanvas() {
                 className={`mode-circle-btn${tool === "pan" ? " is-on" : ""}`}>
                 <Icon name="pan" size={15} />
               </button>
-              <ThemeToggle className="mode-circle-btn" />
             </div>
 
             <div className="toolbar-glass-divider" style={{ width: 1, alignSelf: "stretch", margin: "4px 0" }} />
@@ -9367,20 +9775,56 @@ export default function TakeoffCanvas() {
                 <ToolMenu variant="palette" tiles circleTrigger title="Cut Out — subtract voids/columns" active={CUT_TOOLS.some((t) => t.id === tool)} accent="danger" onOpenChange={onMenuDepth} face={<Icon name="cutOut" size={15} />} items={CUT_TOOLS.map((t) => ({ id: t.id, icon: t.icon, label: t.label, short: t.short, title: `${t.label} — ${t.shortcut}`, shortcut: t.shortcut, active: tool === t.id, onSelect: () => setTool(t.id) }))} />
                 <span style={{ position: "relative", display: "inline-flex" }}>
                   <ToolMenu variant="palette" tiles circleTrigger title="Markup — annotations, not measurements" active={MARKUP_IDS.includes(tool)} onOpenChange={onMenuDepth} face={<Icon name="markup" size={15} />} items={MARKUP_TOOLS.map((t) => ({ id: t.id, icon: t.icon, label: t.label, short: t.short, title: t.shortcut ? `${t.label} — ${t.shortcut}` : t.label, shortcut: t.shortcut, active: tool === t.id, onSelect: () => { setTool(t.id); setMarkupDraft(null); } }))} />
-                  {tool === "highlighter" && (
-                    <div className="toolbar-glass-popover" style={{ position: "absolute", top: "calc(100% + 6px)", left: 0, zIndex: 30, borderRadius: 0, padding: "8px 10px", display: "flex", flexDirection: "column", gap: 7 }}>
+                  {tool === "highlighter" && showHlPopover && (
+                    <div
+                      className="toolbar-glass-popover"
+                      style={{
+                        position: "absolute",
+                        top: "calc(100% + 6px)",
+                        left: 0,
+                        zIndex: 30,
+                        borderRadius: "var(--radius-sm, 6px)",
+                        padding: "8px 10px",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 7,
+                        boxShadow: "var(--shadow-2)",
+                        background: "var(--paper-bright)",
+                        border: "1px solid var(--ink)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 2 }}>
+                        <span style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--ink-muted)" }}>Highlighter</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowHlPopover(false)}
+                          title="Close settings"
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "var(--ink)",
+                            fontSize: 16,
+                            cursor: "pointer",
+                            padding: "0 2px",
+                            lineHeight: 1,
+                            fontWeight: 700,
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
                       <div style={{ display: "flex", gap: 6 }} data-tip="Ink">
                         {HL_INKS.map((c) => (
-                          <button key={c} onClick={() => setHlStyle((st) => ({ ...st, color: c }))} style={{ width: 16, height: 16, padding: 0, background: c, border: hlStyle.color === c ? "2px solid var(--ink)" : "1px solid var(--ink-faint)", cursor: "pointer" }} />
+                          <button key={c} onClick={() => setHlStyle((st) => ({ ...st, color: c }))} style={{ width: 16, height: 16, padding: 0, background: c, border: hlStyle.color === c ? "2px solid var(--ink)" : "1px solid var(--ink-faint)", cursor: "pointer", borderRadius: 3 }} />
                         ))}
                       </div>
                       <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                         {HL_SIZES.map(([lbl, px]) => (
-                          <button key={lbl} onClick={() => setHlStyle((st) => ({ ...st, size: px }))} data-tip={`${lbl === "F" ? "Fine" : lbl === "M" ? "Medium" : "Broad"} tip`} aria-label={`${lbl === "F" ? "Fine" : lbl === "M" ? "Medium" : "Broad"} tip`} style={{ width: 22, height: 20, padding: 0, fontFamily: "var(--f-mono)", fontSize: 10, cursor: "pointer", border: hlStyle.size === px ? "1px solid var(--ink)" : "1px solid var(--ink-faint)", background: hlStyle.size === px ? "var(--ink)" : "transparent", color: hlStyle.size === px ? "var(--paper-bright)" : "var(--ink)" }}>{lbl}</button>
+                          <button key={lbl} onClick={() => setHlStyle((st) => ({ ...st, size: px }))} data-tip={`${lbl === "F" ? "Fine" : lbl === "M" ? "Medium" : "Broad"} tip`} aria-label={`${lbl === "F" ? "Fine" : lbl === "M" ? "Medium" : "Broad"} tip`} style={{ width: 22, height: 20, padding: 0, fontFamily: "var(--f-mono)", fontSize: 10, cursor: "pointer", border: hlStyle.size === px ? "1px solid var(--ink)" : "1px solid var(--ink-faint)", background: hlStyle.size === px ? "var(--ink)" : "transparent", color: hlStyle.size === px ? "var(--paper-bright)" : "var(--ink)", borderRadius: 3 }}>{lbl}</button>
                         ))}
                         <span style={{ width: 1, alignSelf: "stretch", background: "var(--ink-faint)" }} />
                         {[["chisel", "M4 16 L14 6 L18 10 L8 20 Z"], ["round", "M5 17 Q12 3 19 13"]].map(([tip, d]) => (
-                          <button key={tip} onClick={() => setHlStyle((st) => ({ ...st, tip }))} data-tip={`${tip} tip`} aria-label={`${tip} tip`} style={{ width: 24, height: 20, padding: 1, cursor: "pointer", border: hlStyle.tip === tip ? "1px solid var(--ink)" : "1px solid var(--ink-faint)", background: "transparent" }}>
+                          <button key={tip} onClick={() => setHlStyle((st) => ({ ...st, tip }))} data-tip={`${tip} tip`} aria-label={`${tip} tip`} style={{ width: 24, height: 20, padding: 1, cursor: "pointer", border: hlStyle.tip === tip ? "1px solid var(--ink)" : "1px solid var(--ink-faint)", background: "transparent", borderRadius: 3 }}>
                             <svg viewBox="0 0 24 24" width="18" height="14">{tip === "chisel" ? <path d={d} fill="currentColor" stroke="none" /> : <path d={d} fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" />}</svg>
                           </button>
                         ))}
@@ -9503,6 +9947,18 @@ export default function TakeoffCanvas() {
                       <button
                         type="button"
                         role="menuitem"
+                        className={`takeoff-sticky-opt${leftTab === "summary" || showSummary ? " is-active" : ""}`}
+                        onClick={() => {
+                          lastLeftTabRef.current = "summary";
+                          setLeftTab("summary");
+                          setPaletteOpen(false);
+                        }}
+                      >
+                        <Icon name="sheets" size={15} /> Summary
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
                         className={`takeoff-sticky-opt${showBoq ? " is-active" : ""}`}
                         disabled={!shapes.length && !conditions.length}
                         onClick={() => { setShowBoq((v) => !v); setPaletteOpen(false); }}
@@ -9576,9 +10032,9 @@ export default function TakeoffCanvas() {
             </header>
             <div className="cond-edit-float-body">
               <ConditionAppearanceEditor
-                cond={floatEditCond || aCond}
+                cond={floatEditCond && aCond ? { ...floatEditCond, height_ft: aCond.height_ft, thickness_in: aCond.thickness_in } : (floatEditCond || aCond)}
                 onUpdateCond={applyFloatCondEdit}
-                onSetCondParam={applyFloatCondParam}
+                onSetCondParam={syncFloatCondParam}
                 onAssignAttr={applyFloatAssignAttr}
                 conditionColumns={conditionColumns}
                 layout="row"
@@ -9704,7 +10160,11 @@ export default function TakeoffCanvas() {
            onDoubleClick={(e) => e.stopPropagation()}
          >
            <div className="canvas-glass-cluster">
-             {railBtn(toggleLeftDesk, leftTab ? <FolderOpen {...RAIL_ICO} /> : <Folder {...RAIL_ICO} />, "Files, sheets, markups, stamps, RFIs", !!leftTab)}
+             {railBtn(() => {
+                lastLeftTabRef.current = "summary";
+                setLeftTab((cur) => (cur === "summary" ? null : "summary"));
+              }, <Icon name="sheets" size={16} />, "Summary table — hierarchical takeoff", leftTab === "summary")}
+             {railBtn(toggleLeftDesk, leftTab && leftTab !== "summary" ? <FolderOpen {...RAIL_ICO} /> : <Folder {...RAIL_ICO} />, "Files, sheets, markups, stamps, RFIs", !!leftTab && leftTab !== "summary")}
              {railBtn(() => {
                setIllLayersOpen((v) => !v);
              }, <Icon name="layers" size={16} />, "Layers panel", illLayersOpen)}
@@ -9812,7 +10272,7 @@ export default function TakeoffCanvas() {
                  lpTabsSkipClickRef.current = false;
                }}
              >
-             {[{ id: "files", label: "Files", n: sheets.length }, { id: "sheets", label: "Sheets", n: openTabs.length }, { id: "markup", label: "Markups", n: markupCount }, { id: "stamp", label: "Stamps", n: stampLib.stamps.length }, { id: "rfi", label: "RFIs", n: rfis.length }].map((t) => (
+             {[{ id: "summary", label: "Summary", n: boqShapes.length }, { id: "files", label: "Files", n: sheets.length }, { id: "sheets", label: "Sheets", n: openTabs.length }, { id: "markup", label: "Markups", n: markupCount }, { id: "stamp", label: "Stamps", n: stampLib.stamps.length }, { id: "rfi", label: "RFIs", n: rfis.length }].map((t) => (
                <button
                  key={t.id}
                  type="button"
@@ -9850,6 +10310,25 @@ export default function TakeoffCanvas() {
                key={deskTab}
                className={`lp-tab-pane${lpTabMotionRef.current.animate ? (lpTabMotionRef.current.dir < 0 ? " is-back" : " is-fwd") : ""}`}
              >
+             {deskTab === "summary" && (
+                <SummaryPanel
+                  docked={true}
+                  shapes={boqShapes}
+                  conditions={conditions}
+                  sheetLevels={sheetLevels}
+                  sheetLabel={tabLabel}
+                  hiddenShapeIds={hiddenShapeIds}
+                  units={units}
+                  boqLines={boqLines}
+                  projectName={projectName}
+                  activeSheetId={focusKey || sheetKey}
+                  onToggleHideIds={toggleHideIds}
+                  onPatchCondition={updateCondById}
+                  onShapeNavigate={flyToShape}
+                  onClose={() => setLeftTab(null)}
+                  roomForShape={(s) => detectRoomName(s, boqDetectCtx, shapes) || s.room_detected || s.room || ""}
+                />
+              )}
              {deskTab === "files" && (
                <div>
                  <div className="left-panel-glass-actions">
@@ -10277,16 +10756,20 @@ export default function TakeoffCanvas() {
               return sp && hitShapeC(s, p[0] - sp.xOffset, p[1], sp.img.w, sp.img.h, thr);
             });
             if (!hit) { setShapeCtxMenu(null); return; }
-            if (hit.measure_role === "deduct") {
+            const live = shapesRef.current;
+            const curPicks = Object.keys(layerPickIds).filter((id) => live.some((s) => s.id === id));
+            if (curPicks.includes(hit.id) && curPicks.length > 1) {
+              // Preserve multi-selection
+            } else if (hit.measure_role === "deduct") {
               setSelectedCutoutIds((prev) => (prev.has(hit.id) ? prev : new Set([hit.id])));
               setSelectedId(hit.id);
             } else {
               setSelectedCutoutIds(new Set());
-              selectShape(hit.id);
+              selectShape(hit.id, { [hit.id]: true });
             }
             setShapeCtxMenu({
-              x: Math.min(e.clientX - r.left, r.width - 180),
-              y: Math.min(e.clientY - r.top, r.height - 120),
+              x: Math.min(e.clientX - r.left, r.width - 240),
+              y: Math.min(e.clientY - r.top, r.height - 280),
               shapeId: hit.id,
             });
           }}
@@ -10415,6 +10898,8 @@ export default function TakeoffCanvas() {
                   setSymbolFocus(sid);
                 }}
                 onDeductDoor={(ref) => deductDoorOnWall(s.id, ref)}
+                onUpdateHeight={(hFt) => setShapeHeightFt(s.id, hFt)}
+                onUpdateRate={(rVal) => setShapeManualRate(s.id, rVal)}
                 onMove={(nx, ny) => {
                   const cw = containerRef.current?.clientWidth || 1200;
                   const ch = containerRef.current?.clientHeight || 800;
@@ -10427,11 +10912,26 @@ export default function TakeoffCanvas() {
                 onClose={() => { setShapeBoqFocus(null); setShapeBoqHover(null); shapeBoqPinPosRef.current = null; shapeBoqHoverStickyRef.current = false; }}
                 onOpenFinishSource={(fd) => {
                   if (!fd?.source_sheet) return;
+                  const roomName = fd.room_name || data.room || "";
+                  const sheetFloor = fd.floors || floorLabelFromSheetId(s.sheet_id) || "";
+                  const finishTag = fd.tag || data.finish_tag || "";
+                  const roomHit = scheduleKb && roomName
+                    ? lookupScheduleRoomHighlight(scheduleKb, roomName, {
+                      sheetId: fd.source_sheet,
+                      tag: finishTag,
+                      sheetFloor,
+                    })
+                    : null;
+                  const spaceBbox = roomHit?.space_bbox || fd.space_bbox || null;
                   setSymbolSourceView({
                     sheetId: fd.source_sheet,
                     title: fd.source || fd.source_sheet,
-                    bbox: fd.source_bbox || null,
-                    tag: fd.tag || data.finish_tag || "",
+                    bbox: spaceBbox || fd.source_bbox || null,
+                    spaceBbox,
+                    markBbox: fd.source_bbox || null,
+                    tag: finishTag,
+                    room: roomName,
+                    sheetFloor,
                   });
                 }}
                 onPointerEnter={() => { shapeBoqHoverStickyRef.current = true; }}
@@ -10476,6 +10976,7 @@ export default function TakeoffCanvas() {
               });
             };
             const hasSource = !!(sym.schedule?.source_sheet);
+            const detailLinks = sym.kind === "detail" ? (sym.detail_links || []) : [];
             const hasEdits = !!(symbolNotes[noteKey] && Object.keys(symbolNotes[noteKey]).length);
             const openSource = () => {
               if (!sym.schedule?.source_sheet) return;
@@ -10483,6 +10984,14 @@ export default function TakeoffCanvas() {
                 sheetId: sym.schedule.source_sheet,
                 title: sym.schedule.source_title || sym.schedule.source_sheet,
                 bbox: sym.schedule.source_bbox || null,
+                tag: sym.tag,
+              });
+            };
+            const openDetailLink = (link) => {
+              setSymbolSourceView({
+                sheetId: link.sheet_id,
+                title: `${sym.tag} · ${link.title || link.sheet_id}`.replace(/^ · /, ""),
+                bbox: null,
                 tag: sym.tag,
               });
             };
@@ -10551,7 +11060,30 @@ export default function TakeoffCanvas() {
                       </label>
                     );
                   })}
-                  {hasSource && (
+                  {sym.kind === "detail" && detailLinks.length > 0 && (
+                    <div style={{ marginTop: 4, paddingTop: 8, borderTop: "1px solid var(--ink-faint)" }}>
+                      <div style={{ fontSize: 10.5, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Detail sheets</div>
+                      {detailLinks.map((link) => (
+                        <button key={link.sheet_id} type="button" onClick={(e) => { e.stopPropagation(); openDetailLink(link); }}
+                          title="Open matching detail sheet in floating window"
+                          style={{
+                            display: "block", width: "100%", textAlign: "left", padding: "2px 0", border: "none",
+                            background: "transparent", cursor: "pointer", fontSize: 11.5, color: "var(--ink)",
+                            lineHeight: 1.35, fontFamily: "var(--f-body)", textDecoration: "underline",
+                            textUnderlineOffset: 2,
+                          }}>
+                          {link.title}
+                        </button>
+                      ))}
+                      {pinned && detailLinks[0] && (
+                        <button type="button" onClick={(e) => { e.stopPropagation(); openDetailLink(detailLinks[0]); }}
+                          style={{ width: "100%", marginTop: 8, padding: "6px 10px", border: "1px solid var(--ink)", background: "var(--paper-bright)", cursor: "pointer", fontSize: 12, fontWeight: 600, color: "var(--ink)", fontFamily: "var(--f-body)" }}>
+                          Open in floating window →
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {sym.kind !== "detail" && hasSource && (
                     <div style={{ marginTop: 4, paddingTop: 8, borderTop: "1px solid var(--ink-faint)" }}>
                       <div style={{ fontSize: 10.5, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 }}>Source</div>
                       <button type="button" onClick={openSource}
@@ -10583,7 +11115,12 @@ export default function TakeoffCanvas() {
                       </button>
                     </div>
                   )}
-                  {!pinned && !hasSource && !fields.description && !fields.room_name && (
+                  {!pinned && sym.kind === "detail" && !detailLinks.length && !hasSource && (
+                    <div style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.45, marginTop: 2 }}>
+                      No matching detail sheet in project — upload the {sym.tag} PDF from Files.
+                    </div>
+                  )}
+                  {!pinned && sym.kind !== "detail" && !hasSource && !fields.description && !fields.room_name && (
                     <div style={{ fontSize: 11, color: "var(--ink-muted)", lineHeight: 1.45, marginTop: 2 }}>
                       No schedule match yet — click to enter details, or upload the door/finish schedule PDFs.
                     </div>
@@ -10597,6 +11134,12 @@ export default function TakeoffCanvas() {
               sheetId={symbolSourceView.sheetId}
               title={`${symbolSourceView.tag || ""} · ${symbolSourceView.title || ""}`.replace(/^ · /, "")}
               bbox={symbolSourceView.bbox}
+              spaceBbox={symbolSourceView.spaceBbox}
+              markBbox={symbolSourceView.markBbox}
+              room={symbolSourceView.room}
+              tag={symbolSourceView.tag}
+              sheetFloor={symbolSourceView.sheetFloor}
+              scheduleKb={scheduleKb}
               getDoc={docFor}
               onClose={() => setSymbolSourceView(null)}
             />
@@ -11202,6 +11745,19 @@ export default function TakeoffCanvas() {
               <path ref={snapMarkRef} fill="#1f6b4a" stroke="#fff" strokeWidth={1 / tf.scale} style={{ display: "none" }} />
               {/* markup draft marker (first click of cloud/callout) */}
               {markupDraft && <path d={starPath(markupDraft[0], markupDraft[1], 5 / tf.scale)} fill="#1f3fc7" />}
+              {/* marquee box selection */}
+              {selectMarquee && (
+                <rect
+                  x={Math.min(selectMarquee.x0, selectMarquee.x1)}
+                  y={Math.min(selectMarquee.y0, selectMarquee.y1)}
+                  width={Math.abs(selectMarquee.x1 - selectMarquee.x0)}
+                  height={Math.abs(selectMarquee.y1 - selectMarquee.y0)}
+                  fill="rgba(31, 63, 199, 0.12)"
+                  stroke="#1f3fc7"
+                  strokeWidth={1.5 / tf.scale}
+                  strokeDasharray={`${5 / tf.scale} ${3 / tf.scale}`}
+                />
+              )}
             </svg>
           </div>
 
@@ -11406,59 +11962,98 @@ export default function TakeoffCanvas() {
           );
         })()}
 
-        {/* Right-click menu — cutout apply/remove, or remove parent mask */}
+        {/* Right-click menu — cutout apply/remove, selection totals, duplicate, group, hide, delete */}
         {shapeCtxMenu && (() => {
           const hit = shapes.find((s) => s.id === shapeCtxMenu.shapeId);
           if (!hit) return null;
+          const live = shapesRef.current;
+          const curPicks = Object.keys(layerPickIds).filter((id) => live.some((s) => s.id === id));
+          const isMulti = curPicks.includes(hit.id) && curPicks.length > 1;
+          const targetIds = isMulti ? curPicks : [hit.id];
+          const selShapes = shapes.filter((s) => targetIds.includes(s.id));
           const isCut = hit.measure_role === "deduct";
-          const item = (label, onClick, danger = false) => (
+
+          const totFloor = selShapes.reduce((sum, s) => sum + (Number(s.computed?.area_sf) || (s.measure_role === "floor_area" ? Number(s.computed?.floor_sf) || 0 : 0)), 0);
+          const totWall = selShapes.reduce((sum, s) => sum + (Number(s.computed?.gross_face_sf) || Number(s.computed?.wall_face_sf) || 0), 0);
+          const totPerim = selShapes.reduce((sum, s) => sum + (Number(s.computed?.perimeter_lf) || 0), 0);
+          const totLinear = selShapes.reduce((sum, s) => sum + (s.measure_role === "linear" ? Number(s.computed?.length_lf || s.computed?.perimeter_lf || 0) : 0), 0);
+          const totCount = selShapes.reduce((sum, s) => sum + (s.measure_role === "count" ? Number(s.computed?.count || 1) : 0), 0);
+
+          const aU = areaUnit(units);
+          const lU = lenUnit(units);
+
+          const item = (label, onClick, danger = false, shortcut = null) => (
             <button
               key={label}
               type="button"
               onClick={() => { onClick(); setShapeCtxMenu(null); }}
               style={{
-                display: "block", width: "100%", textAlign: "left", padding: "8px 12px",
-                border: "none", background: "transparent", cursor: "pointer",
-                fontSize: 12.5, fontWeight: 600, color: danger ? "var(--c-danger)" : "var(--ink)",
+                display: "flex", width: "100%", textAlign: "left", alignItems: "center", justifyContent: "space-between",
+                padding: "6px 12px", border: "none", background: "transparent", cursor: "pointer",
+                fontSize: 12, fontWeight: 600, color: danger ? "var(--c-danger)" : "var(--ink)",
                 fontFamily: "var(--f-body)",
               }}
               onMouseEnter={(e) => { e.currentTarget.style.background = "var(--paper-cream)"; }}
               onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
             >
-              {label}
+              <span>{label}</span>
+              {shortcut && <span style={{ fontSize: 10, color: "var(--ink-muted)", fontFamily: "var(--f-mono)" }}>{shortcut}</span>}
             </button>
           );
+
           return (
             <div
               role="menu"
               onPointerDown={(e) => e.stopPropagation()}
               style={{
                 position: "absolute", left: shapeCtxMenu.x, top: shapeCtxMenu.y, zIndex: 20,
-                minWidth: 168, background: "var(--paper-bright)", border: "1px solid var(--ink)",
-                boxShadow: "var(--shadow-2)", padding: "4px 0",
+                minWidth: 200, background: "var(--paper-bright)", border: "1px solid var(--ink)",
+                boxShadow: "var(--shadow-2)", padding: "0 0 4px", borderRadius: "var(--radius-sm)",
+                overflow: "hidden",
               }}
             >
-              {isCut ? (
-                <>
-                  {item("Apply cutout to parent", () => applyCutoutsToParents(
-                    selectedCutoutIds.has(hit.id) && selectedCutoutIds.size ? [...selectedCutoutIds] : [hit.id],
-                  ))}
-                  {item("Remove cutout", () => {
-                    const ids = (selectedCutoutIds.has(hit.id) && selectedCutoutIds.size > 1 ? [...selectedCutoutIds] : [hit.id])
-                      .filter((id) => !shapeIsLocked(id));
-                    if (!ids.length) return;
-                    dispatchShape({ type: "delete", ids });
-                    setSelectedCutoutIds(new Set());
-                    setSelectedId(null);
-                  }, true)}
-                </>
-              ) : (
-                item("Remove mask", () => {
-                  if (shapeIsLocked(hit.id)) return;
-                  dispatchShape({ type: "delete", ids: [hit.id] });
-                  setSelectedId(null);
-                }, true)
-              )}
+              {/* Totals Summary Card */}
+              <div style={{ padding: "8px 12px 6px", background: "var(--paper-cream)", borderBottom: "1px solid var(--ink-faint)" }}>
+                <div style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", color: "var(--cobalt)", marginBottom: 4 }}>
+                  {isMulti ? `Selection (${selShapes.length} shapes)` : (hit.room ? `${hit.room}` : `Shape · ${hit.measure_role}`)}
+                </div>
+                <div style={{ display: "grid", gap: 3, fontSize: 11, fontFamily: "var(--f-mono)", color: "var(--ink)" }}>
+                  {totFloor > 0 && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Floor:</span><b>{num(areaVal(totFloor, units))} {aU}</b></div>}
+                  {totWall > 0 && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Wall (gross):</span><b>{num(areaVal(totWall, units))} {aU}</b></div>}
+                  {totPerim > 0 && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Perimeter:</span><b>{num(lenVal(totPerim, units))} {lU}</b></div>}
+                  {totLinear > 0 && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Linear:</span><b>{num(lenVal(totLinear, units))} {lU}</b></div>}
+                  {totCount > 0 && <div style={{ display: "flex", justifyContent: "space-between" }}><span>Count:</span><b>{num(totCount, 0)} EA</b></div>}
+                </div>
+              </div>
+
+              {/* Action items */}
+              <div style={{ paddingTop: 4 }}>
+                {isCut ? (
+                  <>
+                    {item("Apply cutout to parent", () => applyCutoutsToParents(
+                      selectedCutoutIds.has(hit.id) && selectedCutoutIds.size ? [...selectedCutoutIds] : [hit.id],
+                    ))}
+                    {item("Remove cutout", () => {
+                      const ids = (selectedCutoutIds.has(hit.id) && selectedCutoutIds.size > 1 ? [...selectedCutoutIds] : [hit.id])
+                        .filter((id) => !shapeIsLocked(id));
+                      if (!ids.length) return;
+                      dispatchShape({ type: "delete", ids });
+                      setSelectedCutoutIds(new Set());
+                      setSelectedId(null);
+                    }, true)}
+                  </>
+                ) : (
+                  <>
+                    {item("Open in BOQ", () => openBoqForShape(hit.id), false, "B")}
+                    {item("Duplicate", duplicateSelected, false, "Ctrl+D")}
+                    {isMulti && targetIds.length >= 2 && item("Subtract (Cut out void)", subtractSelectedShapes, false, "Shift+X")}
+                    {isMulti && item("Group", groupLayerSelection, false, "Ctrl+G")}
+                    {isMulti && item("Ungroup", ungroupLayerSelection, false, "Ctrl+Shift+U")}
+                    {item(targetIds.some((id) => hiddenShapeIds[id]) ? "Show" : "Hide", () => toggleHideIds(targetIds), false)}
+                    {item("Delete", deleteSelected, true, "Del")}
+                  </>
+                )}
+              </div>
             </div>
           );
         })()}
@@ -11893,6 +12488,7 @@ export default function TakeoffCanvas() {
               onShapeDelete={deleteShapeFromBoq}
               onClearFocus={() => setBoqFocusShapeId(null)}
               onOpenRates={() => setShowRates(true)}
+              onOpenSummary={() => setShowSummary(true)}
               materialRates={materialRates}
               projectSettings={projectSettings}
               pricingCtx={pricingCtx}
@@ -11900,19 +12496,50 @@ export default function TakeoffCanvas() {
           </FloatingWindow>
         )}
 
-        {showFinishesSchedule && (
+        {/* Summary Table — hierarchical floor -> type -> code -> qty floating window */}
+        {showSummary && (
           <FloatingWindow
-            defaultRect={{ x: Math.max(16, ((typeof window !== "undefined" ? window.innerWidth : 1280) - 920) / 2), y: 72, w: 920, h: Math.min(680, (typeof window !== "undefined" ? window.innerHeight : 800) - 96) }}
-            minW={520}
-            minH={360}
+            defaultRect={{ x: Math.max(16, (typeof window !== "undefined" ? window.innerWidth : 1280) - 520), y: 72, w: 480, h: Math.min(740, (typeof window !== "undefined" ? window.innerHeight : 800) - 96) }}
+            minW={380}
+            minH={320}
           >
-            <FinishesSchedulePanel
-              open={showFinishesSchedule}
-              onClose={() => setShowFinishesSchedule(false)}
-              scheduleKb={scheduleKb}
+            <SummaryPanel
+              shapes={boqShapes}
+              conditions={conditions}
+              sheetLevels={sheetLevels}
+              sheetLabel={tabLabel}
+              hiddenShapeIds={hiddenShapeIds}
+              units={units}
+              boqLines={boqLines}
+              projectName={projectName}
+              activeSheetId={focusKey || sheetKey}
+              onToggleHideIds={toggleHideIds}
+              onPatchCondition={updateCondById}
+              onShapeNavigate={flyToShape}
+              onClose={() => setShowSummary(false)}
+              roomForShape={(s) => detectRoomName(s, boqDetectCtx, shapes) || s.room_detected || s.room || ""}
             />
           </FloatingWindow>
         )}
+
+        {showFinishesSchedule && (() => {
+          const selShapeObj = selectedId ? shapes.find((s) => s.id === selectedId) : null;
+          const activeRoom = selShapeObj ? (selShapeObj.room || detectRoomName(selShapeObj, boqDetectCtx, shapes) || selShapeObj.room_detected || "") : "";
+          return (
+            <FloatingWindow
+              defaultRect={{ x: Math.max(16, ((typeof window !== "undefined" ? window.innerWidth : 1280) - 920) / 2), y: 72, w: 920, h: Math.min(680, (typeof window !== "undefined" ? window.innerHeight : 800) - 96) }}
+              minW={520}
+              minH={360}
+            >
+              <FinishesSchedulePanel
+                open={showFinishesSchedule}
+                onClose={() => setShowFinishesSchedule(false)}
+                scheduleKb={scheduleKb}
+                highlightRoom={activeRoom}
+              />
+            </FloatingWindow>
+          );
+        })()}
 
       </div>
 
